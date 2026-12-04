@@ -1,0 +1,167 @@
+name: Release SingPlane
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+      - name: Stage frontend for go:embed
+        run: |
+          mkdir -p server/webdist/dist
+          cp -a web/dist/. server/webdist/dist/
+          test -s server/webdist/dist/index.html
+          python3 - <<'PY'
+          import os
+          import shlex
+          from pathlib import Path
+          from urllib.parse import quote
+          repo = os.environ['GITHUB_SERVER_URL'] + '/' + os.environ['GITHUB_REPOSITORY']
+          path = 'download/' + quote(os.environ['GITHUB_REF_NAME'], safe='') if os.environ['GITHUB_REF_TYPE'] == 'tag' else 'latest/download'
+          script = Path('scripts/install-agent.sh').read_text()
+          installer = script.replace("release_base_default=''", 'release_base_default=' + shlex.quote(repo + '/releases/' + path), 1)
+          Path('server/webdist/dist/install-agent.sh').write_text(installer)
+          Path('dist').mkdir(exist_ok=True)
+          Path('dist/install-agent.sh').write_text(installer)
+          PY
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: server/go.sum
+      - name: Build server
+        working-directory: server
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: amd64
+        run: go build -mod=readonly -trimpath -ldflags='-s -w' -o ../dist/singplane-server-linux-amd64 ./cmd/singplane-server
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: server
+          path: dist/
+          if-no-files-found: error
+
+  agent:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install native musl compiler and protobuf compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools protobuf-compiler
+      - name: Build and verify agent
+        working-directory: agent
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          cargo +stable build --locked --release --target "$TARGET"
+          bin="target/$TARGET/release/singplane-agent"
+          if readelf -lW "$bin" | grep -q INTERP || readelf -dW "$bin" | grep -q NEEDED; then
+            echo "Agent requires a dynamic loader or shared libraries" >&2
+            exit 1
+          fi
+          install -Dm755 "$bin" "../dist/singplane-agent-linux-$ARCH"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: agent-${{ matrix.arch }}
+          path: dist/singplane-agent-linux-${{ matrix.arch }}
+          if-no-files-found: error
+
+  sing-box:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: SagerNet/sing-box
+          ref: 7054cac5124465ffdb145870d7c01885566711b1 # v1.14.3
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.x'
+      - name: Build static sing-box with statistics support
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+          GOTOOLCHAIN: local
+        run: |
+          bin="dist/sing-box-v1.14.3-linux-$GOARCH"
+          go build -mod=readonly -trimpath -tags 'with_v2ray_api,with_utls,with_quic' \
+            -ldflags '-s -w -X github.com/sagernet/sing-box/constant.Version=1.14.3' -o "$bin" ./cmd/sing-box
+          file "$bin" | grep 'statically linked'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sing-box-${{ matrix.arch }}
+          path: dist/sing-box-v1.14.3-linux-${{ matrix.arch }}
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [server, agent, sing-box]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release binaries and installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          assets=(singplane-server-linux-amd64 install-agent.sh)
+          for arch in amd64 arm64; do
+            agent="singplane-agent-linux-$arch"
+            core="sing-box-v1.14.3-linux-$arch"
+            test "$(stat -c %s "$agent")" -le 20971520
+            test "$(stat -c %s "$core")" -le 104857600
+            assets+=("$agent" "$core")
+          done
+          for asset in "${assets[@]}"; do test -s "$asset"; done
+          sha256sum -- "${assets[@]}" > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --draft --title "$TAG" --generate-notes
+          fi
+          gh release upload "$TAG" "${assets[@]}" SHA256SUMS --clobber
+          gh release edit "$TAG" --draft=false

@@ -1,0 +1,30 @@
+# Credentials and local configuration
+.env
+.env.*
+!.env.example
+.secrets/
+*.pem
+*.key
+*.ppk
+*id_rsa*
+*id_ed25519*
+servers.ini
+.initial_recovery_token
+*.initial_recovery_token
+.recovery-*
+
+# Local SQLite data, journals and backups
+*.db*
+
+# Build outputs
+node_modules/
+dist/
+target/
+
+# Go embeds this placeholder on a clean checkout.
+!/server/webdist/dist/
+/server/webdist/dist/*
+!/server/webdist/dist/index.html
+
+.DS_Store
+Thumbs.db

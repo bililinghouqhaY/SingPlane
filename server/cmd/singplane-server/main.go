@@ -1,0 +1,52 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"singplane/server/internal/config"
+	"singplane/server/internal/db"
+	"singplane/server/internal/handler"
+	"singplane/server/internal/service"
+	"syscall"
+	"time"
+)
+
+func main() {
+	c := config.Load()
+	database, err := db.Open(c.Database, os.Stdout)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer database.Close()
+	router, err := handler.New(database, c)
+	if err != nil {
+		log.Fatal(err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go service.Schedule(ctx, database)
+	uptimeDone := make(chan struct{})
+	go func() {
+		defer close(uptimeDone)
+		service.CollectUptime(ctx, database)
+	}()
+	server := http.Server{Addr: c.Listen, Handler: router, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 90 * time.Second}
+	done := make(chan struct{})
+	go func() {
+		<-ctx.Done()
+		deadline, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		server.Shutdown(deadline)
+		close(done)
+	}()
+	log.Printf("SingPlane listening on %s", c.Listen)
+	if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+	<-done
+	<-uptimeDone
+}

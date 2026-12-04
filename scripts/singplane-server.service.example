@@ -1,0 +1,24 @@
+[Unit]
+Description=SingPlane server
+After=network.target
+
+[Service]
+Type=simple
+User=singplane
+Group=singplane
+EnvironmentFile=/etc/singplane/server.env
+ExecStart=/usr/local/bin/singplane-server
+StateDirectory=singplane
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/singplane
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/singplane
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

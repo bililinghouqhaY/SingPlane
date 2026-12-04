@@ -1,0 +1,45 @@
+name: Build static sing-box
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/build-singbox.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: SagerNet/sing-box
+          ref: v1.14.3
+          persist-credentials: false
+      - name: Verify upstream tag
+        run: test "$(git rev-parse HEAD)" = 7054cac5124465ffdb145870d7c01885566711b1
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.x'
+      - name: Compile and check static ELF
+        env:
+          ARCH: ${{ matrix.arch }}
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOTOOLCHAIN: local
+        run: |
+          bin="dist/sing-box-v1.14.3-linux-$ARCH-static"
+          GOARCH="$ARCH" go build -mod=readonly -trimpath -tags 'with_v2ray_api,with_utls,with_quic' \
+            -ldflags '-s -w -X github.com/sagernet/sing-box/constant.Version=1.14.3' -o "$bin" ./cmd/sing-box
+          file "$bin" | grep 'statically linked'
+          go version -m "$bin"
+          if [ "$ARCH" = amd64 ]; then "$bin" version; fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sing-box-v1.14.3-linux-${{ matrix.arch }}-static
+          path: dist/sing-box-*
+          if-no-files-found: error
