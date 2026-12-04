@@ -91,4 +91,4 @@ erDiagram
 - **安装与升级** · Agent 校验更新地址与面板同源，HTTP 客户端禁用重定向。OTA 通过 SHA-256 和配置公钥的 Ed25519 签名校验内核。gRPC 统计服务限制在本地回环接口。[OTA 校验](../agent/src/ota.rs) · [内核管理](../agent/src/singbox.rs)
 - **日志与密钥** · 公开入口关闭访问日志，初始恢复凭据存入私有文件。生产代理或监控采集器应过滤订阅路径、Cookie、Authorization 和带节点令牌的安装命令。
 
-[返回项目首页](../README.md) · [阅读 MRS 订阅指南](MRS_GUIDE.md)
+[返回项目首页](../README.md) · [阅读 MRS 订阅指南](MRS_GUIDE.md) · [部署与运维](DEPLOYMENT.md) · [发行流程](RELEASE_PROCESS.md)

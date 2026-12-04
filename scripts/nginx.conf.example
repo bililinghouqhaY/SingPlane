@@ -1,5 +1,6 @@
 # Include this file in nginx's http context (e.g. /etc/nginx/conf.d/singplane.conf).
-# Install a certificate and private key for each enabled hostname at the paths below.
+# Replace the example names and certificate paths. The backend must listen on
+# 127.0.0.1:3002 (or adjust each proxy_pass). Test with nginx -t before reload.
 limit_req_zone $binary_remote_addr zone=singplane_sub:10m rate=60r/m;
 
 server {
@@ -57,7 +58,9 @@ server {
 }
 
 # Optional Stealth Panel. Omit this block for a subscription-only gateway.
-# Set the panel's WebAuthn RP ID and allowed origin for the chosen hostname.
+# Reach this loopback listener over your private route or tunnel. Use the hostname
+# as SINGPLANE_RP_ID and the exact browser origin (including any nonstandard port)
+# as SINGPLANE_RP_ORIGINS, e.g. https://dash.example.com:18443.
 server {
     listen 127.0.0.2:18443 ssl;
     server_name dash.example.com;

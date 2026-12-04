@@ -3,19 +3,26 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"syscall"
+	"time"
+
 	"singplane/server/internal/config"
 	"singplane/server/internal/db"
 	"singplane/server/internal/handler"
 	"singplane/server/internal/service"
-	"syscall"
-	"time"
+	"singplane/server/internal/version"
 )
 
 func main() {
+	if len(os.Args) == 2 && (os.Args[1] == "--version" || os.Args[1] == "-version") {
+		fmt.Println(version.String())
+		return
+	}
 	c := config.Load()
 	database, err := db.Open(c.Database, os.Stdout)
 	if err != nil {
@@ -43,7 +50,7 @@ func main() {
 		server.Shutdown(deadline)
 		close(done)
 	}()
-	log.Printf("SingPlane listening on %s", c.Listen)
+	log.Printf("SingPlane %s listening on %s", version.Label(), c.Listen)
 	if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}

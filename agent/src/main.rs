@@ -151,8 +151,18 @@ async fn cycle(config: &Config, panel: &Panel, store: &mut Store, core: &mut Cor
     }
 }
 
+fn version_requested(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    args.next()
+        .is_some_and(|arg| arg == "--version" || arg == "-V")
+        && args.next().is_none()
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    if version_requested(std::env::args_os().skip(1)) {
+        println!("singplane-agent {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let config = Config::load()?;
     let mut store = Store::open(&config.state_dir)?;
     let panel = Panel::new(&config)?;
@@ -180,4 +190,25 @@ async fn main() -> Result<()> {
         }
     }
     store.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_requested;
+
+    #[test]
+    fn version_flags_must_stand_alone() {
+        for (args, expected) in [
+            (vec!["--version"], true),
+            (vec!["-V"], true),
+            (vec![], false),
+            (vec!["--config", "-V"], false),
+            (vec!["--version", "extra"], false),
+        ] {
+            assert_eq!(
+                version_requested(args.into_iter().map(Into::into)),
+                expected
+            );
+        }
+    }
 }

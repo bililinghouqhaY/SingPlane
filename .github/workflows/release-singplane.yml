@@ -1,6 +1,11 @@
 name: Release SingPlane
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag (defaults to v<VERSION> on the selected ref)'
+        required: false
+        type: string
   push:
     tags: ['v*']
 
@@ -8,58 +13,83 @@ permissions:
   contents: read
 
 jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      commit: ${{ steps.verify.outputs.commit }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Select release tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            tag=$GITHUB_REF_NAME
+          else
+            tag=${INPUT_TAG:-v$(cat VERSION)}
+          fi
+          [[ $tag =~ ^v[0-9][0-9A-Za-z.+-]*$ ]] || { echo "Expected a v-prefixed SemVer tag" >&2; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          persist-credentials: false
+      - name: Verify versions and pin the build commit
+        id: verify
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          sh scripts/check-sanitization.sh --check-version
+          [[ $TAG == "v$(cat VERSION)" ]] || { echo "Tag $TAG differs from VERSION" >&2; exit 1; }
+          commit=$(git rev-parse HEAD)
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            [[ $commit == "$(git rev-parse "$GITHUB_SHA^{commit}")" ]]
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: Scan release sources
+        env:
+          PRIVATE_PATTERNS: ${{ secrets.SINGPLANE_SANITIZE_PATTERNS }}
+        run: sh scripts/check-sanitization.sh --denylist <(printf '%s\n' "$PRIVATE_PATTERNS")
+        shell: bash
+
   server:
+    needs: prepare
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Build frontend
-        working-directory: web
-        run: |
-          npm ci
-          npm run build
-      - name: Stage frontend for go:embed
-        run: |
-          mkdir -p server/webdist/dist
-          cp -a web/dist/. server/webdist/dist/
-          test -s server/webdist/dist/index.html
-          python3 - <<'PY'
-          import os
-          import shlex
-          from pathlib import Path
-          from urllib.parse import quote
-          repo = os.environ['GITHUB_SERVER_URL'] + '/' + os.environ['GITHUB_REPOSITORY']
-          path = 'download/' + quote(os.environ['GITHUB_REF_NAME'], safe='') if os.environ['GITHUB_REF_TYPE'] == 'tag' else 'latest/download'
-          script = Path('scripts/install-agent.sh').read_text()
-          installer = script.replace("release_base_default=''", 'release_base_default=' + shlex.quote(repo + '/releases/' + path), 1)
-          Path('server/webdist/dist/install-agent.sh').write_text(installer)
-          Path('dist').mkdir(exist_ok=True)
-          Path('dist/install-agent.sh').write_text(installer)
-          PY
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: '1.26.x'
           cache-dependency-path: server/go.sum
-      - name: Build server
-        working-directory: server
+      - name: Build both static servers and stage release installers
         env:
-          CGO_ENABLED: '0'
-          GOOS: linux
-          GOARCH: amd64
-        run: go build -mod=readonly -trimpath -ldflags='-s -w' -o ../dist/singplane-server-linux-amd64 ./cmd/singplane-server
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          bash scripts/build-release.sh --arches amd64,arm64 --skip-agent --out-dir dist/server \
+            --release-base "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG"
+          test -s dist/server/install-server.sh && test -s dist/server/install-agent.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: server
-          path: dist/
+          path: |
+            dist/server/singplane-server-linux-*
+            dist/server/install-*.sh
           if-no-files-found: error
 
   agent:
+    needs: prepare
     strategy:
       matrix:
         include:
@@ -73,6 +103,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
       - name: Install native musl compiler and protobuf compiler
         run: |
@@ -85,9 +116,11 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           rustup toolchain install stable --profile minimal --target "$TARGET"
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/build/home --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/build/cargo --remap-path-prefix=$GITHUB_WORKSPACE=/build/src"
           cargo +stable build --locked --release --target "$TARGET"
           bin="target/$TARGET/release/singplane-agent"
-          if readelf -lW "$bin" | grep -q INTERP || readelf -dW "$bin" | grep -q NEEDED; then
+          headers=$(readelf -lWd "$bin")
+          if grep -Eq '(^[[:space:]]*INTERP[[:space:]]|\(NEEDED\))' <<< "$headers"; then
             echo "Agent requires a dynamic loader or shared libraries" >&2
             exit 1
           fi
@@ -99,6 +132,7 @@ jobs:
           if-no-files-found: error
 
   sing-box:
+    needs: prepare
     runs-on: ubuntu-24.04
     strategy:
       matrix:
@@ -130,38 +164,82 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [server, agent, sing-box]
+    needs: [prepare, server, agent, sing-box]
     runs-on: ubuntu-24.04
+    concurrency:
+      group: singplane-release-${{ needs.prepare.outputs.tag }}
+      cancel-in-progress: false
     permissions:
       contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          path: dist
+          path: dist/release
           merge-multiple: true
-      - name: Publish release binaries and installer
+      - name: Verify release assets and prepare notes
+        run: |
+          bash scripts/build-release.sh --print-notes "$TAG" > "$RUNNER_TEMP/release-notes"
+          cd dist/release
+          shopt -s nullglob dotglob
+          files=(*)
+          [[ ${#files[@]} == 8 ]] || { echo "Expected eight assets, received ${#files[@]}" >&2; exit 1; }
+          assets=(install-agent.sh install-server.sh)
+          for arch in amd64 arm64; do
+            assets+=("singplane-server-linux-$arch" "singplane-agent-linux-$arch" "sing-box-v1.14.3-linux-$arch")
+          done
+          for file in "${assets[@]}"; do
+            case $file in
+              install-*.sh) max=$((1024 * 1024)) ;;
+              singplane-agent-*) max=$((20 * 1024 * 1024)) ;;
+              *) max=$((100 * 1024 * 1024)) ;;
+            esac
+            [[ -f $file && ! -L $file && -s $file && $(stat -c %s "$file") -le $max ]] || {
+              echo "Missing, empty, or oversized asset: $file (maximum $max bytes)" >&2; exit 1;
+            }
+          done
+          sha256sum -- * > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+      - name: Publish verified assets
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          GH_ENTERPRISE_TOKEN: ${{ github.token }}
+          BUILD_COMMIT: ${{ needs.prepare.outputs.commit }}
         run: |
-          cd dist
-          assets=(singplane-server-linux-amd64 install-agent.sh)
-          for arch in amd64 arm64; do
-            agent="singplane-agent-linux-$arch"
-            core="sing-box-v1.14.3-linux-$arch"
-            test "$(stat -c %s "$agent")" -le 20971520
-            test "$(stat -c %s "$core")" -le 104857600
-            assets+=("$agent" "$core")
-          done
-          for asset in "${assets[@]}"; do test -s "$asset"; done
-          sha256sum -- "${assets[@]}" > SHA256SUMS
-          sha256sum --check --strict SHA256SUMS
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --verify-tag --draft --title "$TAG" --generate-notes
+          # gh requires a GitHub-compatible release API. Gitea Actions can run the
+          # build jobs; native Gitea publishing requires its own release client.
+          export GH_HOST=${GITHUB_SERVER_URL#*://}
+          export GH_REPO=$GH_HOST/$GITHUB_REPOSITORY
+          [[ $(gh api "repos/{owner}/{repo}/commits/$TAG" --jq .sha) == "$BUILD_COMMIT" ]] || {
+            echo "Release tag no longer points to the verified commit" >&2; exit 1;
+          }
+          cd dist/release
+          notes=(--generate-notes)
+          if grep -q '[^[:space:]]' "$RUNNER_TEMP/release-notes"; then
+            notes=(--notes-file "$RUNNER_TEMP/release-notes")
           fi
-          gh release upload "$TAG" "${assets[@]}" SHA256SUMS --clobber
-          gh release edit "$TAG" --draft=false
+          flags=()
+          if [[ ${TAG%%+*} == *-* ]]; then flags+=(--prerelease --latest=false); fi
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [[ $draft == false ]]; then
+              gh release download "$TAG" --pattern SHA256SUMS --dir "$RUNNER_TEMP/published"
+              cmp SHA256SUMS "$RUNNER_TEMP/published/SHA256SUMS" || {
+                echo "Published assets differ; use a new version for changed builds" >&2; exit 1;
+              }
+              echo "This release has already been published with the same checksums."
+              exit 0
+            fi
+          else
+            gh release create "$TAG" --verify-tag --draft --title "$TAG" "${flags[@]}" "${notes[@]}"
+          fi
+          gh release upload "$TAG" ./* --clobber
+          if [[ ${notes[0]} == --notes-file ]]; then
+            gh release edit "$TAG" --draft=false "${flags[@]}" "${notes[@]}"
+          else
+            gh release edit "$TAG" --draft=false "${flags[@]}"
+          fi

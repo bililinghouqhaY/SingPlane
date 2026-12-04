@@ -4,6 +4,7 @@ After=network.target
 
 [Service]
 Type=simple
+# Create the dedicated account and root:singplane (0640) environment file first.
 User=singplane
 Group=singplane
 EnvironmentFile=/etc/singplane/server.env
@@ -13,6 +14,7 @@ StateDirectoryMode=0700
 WorkingDirectory=/var/lib/singplane
 UMask=0077
 NoNewPrivileges=yes
+CapabilityBoundingSet=
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

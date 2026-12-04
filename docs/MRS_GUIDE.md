@@ -86,4 +86,4 @@ rules:
 
 真实 MRS 文件可包含能读取成员节点的地址，以及自定义代理凭据。对外展示配置时使用 Studio 的脱敏预览。若完整文件已外泄，按其中实际包含的凭据分别轮换。
 
-[返回项目首页](../README.md) · [查看系统架构](ARCHITECTURE.md)
+[返回项目首页](../README.md) · [查看系统架构](ARCHITECTURE.md) · [部署与运维](DEPLOYMENT.md) · [更新日志](../CHANGELOG.md)

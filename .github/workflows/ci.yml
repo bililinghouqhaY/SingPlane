@@ -5,6 +5,28 @@ permissions:
   contents: read
 
 jobs:
+  hygiene:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Check release versions
+        run: sh scripts/check-sanitization.sh --check-version
+      - name: Scan filenames and file contents
+        env:
+          PRIVATE_PATTERNS: ${{ secrets.SINGPLANE_SANITIZE_PATTERNS }}
+        run: sh scripts/check-sanitization.sh --denylist <(printf '%s\n' "$PRIVATE_PATTERNS")
+        shell: bash
+      - name: Check shell syntax
+        run: |
+          for script in scripts/*.sh; do
+            case "$(head -n 1 "$script")" in
+              *bash*) bash -n "$script" ;;
+              *) sh -n "$script" ;;
+            esac
+          done
+
   go:
     runs-on: ubuntu-24.04
     defaults:

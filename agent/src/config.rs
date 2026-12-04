@@ -81,10 +81,10 @@ impl Config {
             None => env::var_os("SINGPLANE_AGENT_CONFIG")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| "/etc/singplane-agent/config.json".into()),
-            _ => bail!("usage: singplane-agent [--config PATH]"),
+            _ => bail!("usage: singplane-agent [--config PATH | --version | -V]"),
         };
         if args.next().is_some() {
-            bail!("usage: singplane-agent [--config PATH]");
+            bail!("usage: singplane-agent [--config PATH | --version | -V]");
         }
         let config: Self = serde_json::from_slice(
             &fs::read(&path).with_context(|| format!("read {}", path.display()))?,

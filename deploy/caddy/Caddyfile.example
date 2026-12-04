@@ -1,0 +1,57 @@
+{
+	# Proxy errors can include the full subscription URL, too.
+	log default {
+		exclude http.log.access http.log.error
+	}
+}
+
+(security_headers) {
+	header {
+		defer
+		X-Frame-Options DENY
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		Strict-Transport-Security max-age=31536000
+	}
+}
+
+{$SINGPLANE_PUBLIC_DOMAIN:sub.example.com} {
+	import security_headers
+
+	# Match case exactly. Only the sync endpoint is public under /api/v1/agent/.
+	@public path_regexp public ^/(healthz|install-agent\.sh|api/v1/agent/sync|sub/.*|mrs/.*)$
+	handle @public {
+		# Forward only when the upstream sees the same path as the matcher.
+		@noncanonical expression `{http.request.uri.path} != {re.public.0}`
+		respond @noncanonical 404
+		reverse_proxy singplane:3002 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	@downloads path_regexp downloads ^/downloads/
+	handle @downloads {
+		uri strip_prefix /downloads
+		root * /srv/downloads
+		file_server
+	}
+
+	handle {
+		respond 404
+	}
+}
+
+{$SINGPLANE_ADMIN_DOMAIN:dash.example.com} {
+	import security_headers
+
+	# Allow only the direct peer addresses of authorized VPN clients or administrators.
+	@admin remote_ip {$SINGPLANE_ADMIN_CIDRS:127.0.0.1/32}
+	handle @admin {
+		reverse_proxy singplane:3002 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+	handle {
+		respond 404
+	}
+}

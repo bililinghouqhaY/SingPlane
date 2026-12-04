@@ -25,6 +25,29 @@ with_realm=false
 skip_singbox=false
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        -h|--help)
+            cat <<'HELP'
+Usage: sh install-agent.sh --panel-url URL --token-file PATH [options]
+
+  --panel-url URL       Panel endpoint (aliases: --panel, --server; env: PANEL_URL).
+  --token-file PATH     Read the node token from a protected file. Alternatively
+                        set SINGPLANE_NODE_TOKEN or use --node-token/--token VALUE.
+  --release-base URL    Release assets and SHA256SUMS (env: SINGPLANE_RELEASE_BASE).
+  --binary PATH         Local agent; place the release SHA256SUMS beside it.
+  --node-code CODE      Node identifier supplied by the panel.
+  --base-config PATH    Base sing-box configuration on this node.
+  --ota-public-key HEX  OTA verification key (64 hexadecimal digits).
+  --singbox-version V   Select a released sing-box version.
+  --skip-singbox        Skip sing-box installation and configuration.
+  --with-realm          Set up the optional realm service.
+  -h, --help            Show this help.
+
+Examples (run as root):
+  sh install-agent.sh --panel https://sub.example.com --token-file /run/secrets/node-token
+  sh install-agent.sh --panel https://sub.example.com --token-file /run/secrets/node-token \
+      --binary ./singplane-agent-linux-amd64 --skip-singbox
+HELP
+            exit 0 ;;
         --with-realm) with_realm=true; shift; continue ;;
         --skip-singbox) skip_singbox=true; shift; continue ;;
     esac
