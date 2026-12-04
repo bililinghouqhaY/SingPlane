@@ -16,7 +16,7 @@
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-455569?style=flat-square"></a>
 </p>
 
-<img src="docs/assets/architecture.png" width="100%" alt="SingPlane 架构。私有面板与公开订阅入口共用 Go 控制面。节点主动向公开入口拉取配置，并在本机读取 sing-box 统计。">
+<img src="docs/assets/architecture-zh.png" width="100%" alt="SingPlane 架构。私有面板与公开订阅入口共用 Go 控制面。节点主动向公开入口拉取配置，并在本机读取 sing-box 统计。">
 
 [快速开始](#快速开始) · [系统架构](docs/ARCHITECTURE.md) · [MRS 订阅指南](docs/MRS_GUIDE.md)
 

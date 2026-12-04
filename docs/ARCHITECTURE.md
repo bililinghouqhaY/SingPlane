@@ -2,7 +2,7 @@
 
 SingPlane 将管理状态集中在一个 Go 进程和一个 SQLite 数据库中。成员客户端通过 HTTPS 获取订阅，节点 Agent 主动同步配置和用量，代理流量由相应节点上的 sing-box 处理。
 
-![私有面板与公开订阅入口连接控制面，Rust Agent 主动同步并读取本地 sing-box 统计](assets/architecture.png)
+![私有面板与公开订阅入口连接控制面，Rust Agent 主动同步并读取本地 sing-box 统计](assets/architecture-zh.png)
 
 ## 运行时边界
 
