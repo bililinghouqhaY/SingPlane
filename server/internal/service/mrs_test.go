@@ -13,6 +13,29 @@ import (
 	"singplane/server/internal/service"
 )
 
+func TestMRSStudioSparseCollections(t *testing.T) {
+	sparse := `{"custom_proxies":null,"proxy_groups":[{"name":"g"}],"dns":{"nameserver_policy":[{"key":"example.com"}]}}`
+	global, err := service.GlobalMRSConfig(map[string]string{"mrs_global_config": sparse})
+	if err != nil {
+		t.Fatal(err)
+	}
+	imported, _, err := service.ParseMRSYAML("proxy-groups: [{name: g, type: select}]")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var override service.UserMRSOverride
+	if err := json.Unmarshal([]byte(`{"extra_groups":[{"name":"g"}],"extra_nameserver_policy":[{}],"custom_config":`+sparse+`}`), &override); err != nil {
+		t.Fatal(err)
+	}
+	override.Normalize()
+	for _, model := range []any{global, imported, override} {
+		data, err := json.Marshal(model)
+		if err != nil || strings.Contains(string(data), ":null") {
+			t.Fatalf("unexpected null in editor response: %s (%v)", data, err)
+		}
+	}
+}
+
 func TestParseMRSYAMLAnchors(t *testing.T) {
 	const raw = `mixed-port: 7891
 allow-lan: true
@@ -21,7 +44,7 @@ rule-anchor:
 rule-providers:
   imported: {<<: *domain, url: https://example.test/import.mrs}
 proxy-providers:
-  singplane_nodes: {type: http, url: https://example.test/sub/old-token, proxy: Remote, override: {additional-prefix: GL}}
+  singplane_nodes: {type: http, url: https://example.test/sub/old-token, proxy: Remote, override: {additional-prefix: DEMO}}
   private: {type: http, url: https://example.test/private, health-check: {enable: true, interval: 60}}
 proxies: [{name: LAN, type: direct, interface-name: tun0}]
 proxy-groups: [{name: All, type: select, use: [private], proxies: [LAN]}]
@@ -39,7 +62,7 @@ sniffer: {enable: true, skip-domain: ['+.apple.com']}
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Basic.MixedPort != 7891 || c.Basic.NTPServer != "ntp.example" || !c.Basic.StoreSelected || !c.Basic.SnifferEnable || c.BuiltinProvider.Prefix != "GL" || c.BuiltinProvider.Proxy != "DIRECT" || len(c.ProxyProviders) != 1 || c.ProxyProviders[0].Name != "private" || len(c.CustomProxies) != 1 || !strings.Contains(c.CustomProxies[0].YAML, "interface-name: tun0") {
+	if c.Basic.MixedPort != 7891 || c.Basic.NTPServer != "ntp.example" || !c.Basic.StoreSelected || !c.Basic.SnifferEnable || c.BuiltinProvider.Prefix != "DEMO" || c.BuiltinProvider.Proxy != "DIRECT" || len(c.ProxyProviders) != 1 || c.ProxyProviders[0].Name != "private" || len(c.CustomProxies) != 1 || !strings.Contains(c.CustomProxies[0].YAML, "interface-name: tun0") {
 		t.Fatal(c)
 	}
 	if len(c.RuleProviders) != 1 || c.RuleProviders[0].Format != "mrs" || c.RuleProviders[0].Behavior != "domain" || c.RuleProviders[0].Interval != 1200 || len(c.DNS.NameserverPolicy) != 2 || len(c.DNS.Hosts) != 1 {
@@ -270,5 +293,205 @@ func TestMRSPreviewSecretsAndPanelIsolation(t *testing.T) {
 		if !found {
 			t.Fatal("panel group missing")
 		}
+	}
+}
+
+func TestPanelGroupExplicitVisibility(t *testing.T) {
+	d := fixture(t)
+	execSQL(t, d, `INSERT OR REPLACE INTO system_settings VALUES('panel_domain','panel.example'),('panel_proxy_group','Tunnel'),('panel_group_hidden','true')`)
+	config, _, err := service.ParseMRSYAML(`proxy-groups: [{name: Tunnel, type: select, proxies: [DIRECT], hidden: false}]
+rules: ['MATCH,DIRECT']`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.RenderMRSPreview(t.Context(), d, service.MRSPreviewRequest{GlobalConfig: &config})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Groups []service.MRSProxyGroup `yaml:"proxy-groups"`
+	}
+	if err := yaml.Unmarshal([]byte(result.YAML), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Groups) != 1 || doc.Groups[0].Name != "Tunnel" || doc.Groups[0].Hidden == nil || *doc.Groups[0].Hidden {
+		t.Fatal(doc.Groups)
+	}
+}
+
+func TestMRSInheritOrdering(t *testing.T) {
+	d := fixture(t)
+	global := service.DefaultGlobalMRSConfig()
+	global.CustomProxies = []service.MRSCustomProxy{
+		{Name: "GlobalA", Enabled: true, YAML: "type: direct"},
+		{Name: "GlobalB", Enabled: true, YAML: "type: direct"},
+	}
+	override := service.EmptyMRSOverride()
+	override.CustomProxies = []service.MRSCustomProxy{
+		{Name: "PrivateTW", Enabled: true, YAML: "type: direct"},
+	}
+	override.CustomProxyOrder = []string{"PrivateTW", "StaleMissing", "PrivateTW", "GlobalB"}
+	override.ExtraGroups = []service.MRSProxyGroup{
+		{Name: "私有家宽", Enabled: true, Type: "select", Proxies: []string{"PrivateTW", "DIRECT"}},
+	}
+	override.GroupOrder = []string{"私有家宽", "日本", "StaleGroup", "默认", "日本"}
+	result, err := service.RenderMRSPreview(t.Context(), d, service.MRSPreviewRequest{
+		GlobalConfig: &global,
+		UserOverride: &override,
+		Mode:         "inherit",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Proxies []struct{ Name string } `yaml:"proxies"`
+		Groups  []struct{ Name string } `yaml:"proxy-groups"`
+	}
+	if err := yaml.Unmarshal([]byte(result.YAML), &doc); err != nil {
+		t.Fatal(err)
+	}
+	proxyNames := make([]string, 0, len(doc.Proxies))
+	for _, p := range doc.Proxies {
+		proxyNames = append(proxyNames, p.Name)
+	}
+	if !slices.Equal(proxyNames, []string{"PrivateTW", "GlobalB", "GlobalA"}) {
+		t.Fatalf("unexpected proxy order: %v", proxyNames)
+	}
+	groupNames := make([]string, 0, len(doc.Groups))
+	for _, g := range doc.Groups {
+		groupNames = append(groupNames, g.Name)
+	}
+	if len(groupNames) < 4 || !slices.Equal(groupNames[:3], []string{"私有家宽", "日本", "默认"}) {
+		t.Fatalf("unexpected group order prefix: %v", groupNames)
+	}
+	if !slices.Contains(groupNames[3:], "香港") || !slices.Contains(groupNames[3:], "OpenAI") {
+		t.Fatalf("unlisted global groups should be preserved after ordered items: %v", groupNames)
+	}
+}
+
+func TestMRSInheritDisableProvidersCustomProxiesAndRuleProviders(t *testing.T) {
+	d := fixture(t)
+	global := service.DefaultGlobalMRSConfig()
+	global.ProxyProviders = []service.MRSProxyProvider{
+		{Name: "ext_a", Enabled: true, URL: "https://a.example/sub", Interval: 3600, Proxy: "DIRECT"},
+		{Name: "ext_b", Enabled: true, URL: "https://b.example/sub", Interval: 3600, Proxy: "DIRECT"},
+	}
+	global.CustomProxies = []service.MRSCustomProxy{
+		{Name: "StaticA", Enabled: true, YAML: "type: direct"},
+		{Name: "StaticB", Enabled: true, YAML: "type: direct"},
+	}
+	global.ProxyGroups = append(global.ProxyGroups, service.MRSProxyGroup{
+		Name: "MixGroup", Enabled: true, Type: "select", Use: []string{"ext_a", "ext_b"}, Proxies: []string{"StaticA", "StaticB", "DIRECT"},
+	})
+	override := service.EmptyMRSOverride()
+	override.DisabledProviders = []string{"ext_a"}
+	override.DisabledCustomProxies = []string{"StaticA"}
+	override.DisabledRuleProviders = []string{"openai"}
+
+	res, err := service.RenderMRSPreview(t.Context(), d, service.MRSPreviewRequest{
+		GlobalConfig: &global,
+		UserOverride: &override,
+		Mode:         "inherit",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Providers     map[string]any `yaml:"proxy-providers"`
+		RuleProviders map[string]any `yaml:"rule-providers"`
+		Proxies       []struct{ Name string }
+		Groups        []struct {
+			Name    string
+			Use     []string
+			Proxies []string
+		} `yaml:"proxy-groups"`
+		Rules []string
+	}
+	if err := yaml.Unmarshal([]byte(res.YAML), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := doc.Providers["ext_a"]; ok {
+		t.Fatal("disabled global external provider ext_a should be omitted")
+	}
+	if _, ok := doc.Providers["ext_b"]; !ok {
+		t.Fatal("enabled global external provider ext_b should remain")
+	}
+	if _, ok := doc.RuleProviders["openai"]; ok {
+		t.Fatal("disabled global rule provider openai should be omitted")
+	}
+	for _, r := range doc.Rules {
+		if strings.HasPrefix(r, "RULE-SET,openai,") {
+			t.Fatalf("RULE-SET referencing disabled provider should be omitted: %s", r)
+		}
+	}
+	for _, p := range doc.Proxies {
+		if p.Name == "StaticA" {
+			t.Fatal("disabled global static proxy StaticA should be omitted")
+		}
+	}
+	for _, g := range doc.Groups {
+		if g.Name == "MixGroup" {
+			if slices.Contains(g.Use, "ext_a") || !slices.Contains(g.Use, "ext_b") {
+				t.Fatalf("unexpected MixGroup use: %v", g.Use)
+			}
+			if slices.Contains(g.Proxies, "StaticA") || !slices.Contains(g.Proxies, "StaticB") {
+				t.Fatalf("unexpected MixGroup proxies: %v", g.Proxies)
+			}
+		}
+	}
+}
+
+func TestMRSSecurityHardeningURLsRedactionAndHosts(t *testing.T) {
+	d := fixture(t)
+	if err := service.ValidateMRSSetting("panel_proxy_group", "DIRECT"); err == nil {
+		t.Fatal("expected reserved panel_proxy_group DIRECT to be rejected")
+	}
+	if err := service.ValidateMRSSetting("panel_proxy_group", "REJECT"); err == nil {
+		t.Fatal("expected reserved panel_proxy_group REJECT to be rejected")
+	}
+	global := service.DefaultGlobalMRSConfig()
+	global.Basic.GeoxMMDB = "http://insecure.example/Country.mmdb"
+	if _, err := service.RenderMRSPreview(t.Context(), d, service.MRSPreviewRequest{GlobalConfig: &global}); err == nil {
+		t.Fatal("expected plaintext http geox_mmdb to be rejected")
+	}
+	global = service.DefaultGlobalMRSConfig()
+	global.ProxyProviders = []service.MRSProxyProvider{
+		{Name: "bad", Enabled: true, URL: "https://127.0.0.1/sub", Proxy: "DIRECT"},
+	}
+	if _, err := service.RenderMRSPreview(t.Context(), d, service.MRSPreviewRequest{GlobalConfig: &global}); err == nil {
+		t.Fatal("expected loopback provider URL to be rejected")
+	}
+	// Verify WireGuard pre-shared-key redaction and panel_domain hosts stripping
+	execSQL(t, d, "UPDATE system_settings SET value='panel.example' WHERE key='panel_domain'")
+	global = service.DefaultGlobalMRSConfig()
+	global.CustomProxies = []service.MRSCustomProxy{
+		{Name: "WG", Enabled: true, YAML: "type: wireguard\npre-shared-key: super-secret-psk\nauth-str: hy1-secret"},
+	}
+	global.DNS.Hosts = []service.MRSHostEntry{
+		{Domain: "panel.example", Value: "192.0.2.99"},
+		{Domain: "+.example", Value: "192.0.2.88"},
+		{Domain: "keep.internal", Value: "192.0.2.10"},
+	}
+	res, err := service.RenderMRSPreview(t.Context(), d, service.MRSPreviewRequest{GlobalConfig: &global})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(res.YAML, "super-secret-psk") || strings.Contains(res.YAML, "hy1-secret") {
+		t.Fatalf("expected sensitive proxy secrets to be redacted: %s", res.YAML)
+	}
+	var doc struct {
+		Hosts map[string]any `yaml:"hosts"`
+	}
+	if err := yaml.Unmarshal([]byte(res.YAML), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := doc.Hosts["panel.example"]; exists {
+		t.Fatal("hosts entry matching panel_domain must be stripped")
+	}
+	if _, exists := doc.Hosts["+.example"]; exists {
+		t.Fatal("wildcard hosts entry matching panel_domain must be stripped")
+	}
+	if doc.Hosts["keep.internal"] != "192.0.2.10" {
+		t.Fatalf("unrelated hosts entry should remain: %v", doc.Hosts)
 	}
 }

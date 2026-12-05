@@ -18,20 +18,27 @@ import {
   GripVertical,
   ArrowUp,
   ArrowDown,
+  Radar,
 } from 'lucide-vue-next'
 import { api, ApiError, items, useResource, useAction, copyText, getNodeInstallCmd, nodeInstallCommand, notify, reorderNodes, upgradeNodeCore } from '../lib/api'
 import { useSecretLifetime } from '../lib/secrets'
 import { size, GiB, statuses, date, dateInput, timestamp, flag } from '../lib/display'
-import type { PhysicalNode, NodeStatus, Settings } from '../types'
+import type { PhysicalNode, NodeStatus, ProbeResult, ProbeService, Settings } from '../types'
 import Modal from '../components/Modal.vue'
+import AgentUpgradeModal from '../components/AgentUpgradeModal.vue'
 import PageHead from '../components/PageHead.vue'
 import LoadState from '../components/LoadState.vue'
 import UsageBar from '../components/UsageBar.vue'
 import FormActions from '../components/FormActions.vue'
 const globalVersion = ref('')
+const globalAgentVersion = ref('')
 const { data, loading, error, load } = useResource(async () => {
-  const [nodes, settings] = await Promise.all([items<PhysicalNode>('nodes'), api<Settings>('admin/settings?fields=singbox_target_version')])
+  const [nodes, settings] = await Promise.all([
+    items<PhysicalNode>('nodes'),
+    api<Settings>('admin/settings?fields=singbox_target_version,agent_target_version'),
+  ])
   globalVersion.value = settings.singbox_target_version || ''
+  globalAgentVersion.value = settings.agent_target_version || ''
   return nodes
 }, [])
 const { busy, run } = useAction()
@@ -130,10 +137,42 @@ const installCommand = computed(() => wrapCurlBootstrap(install.value?.command |
 const withRealm = ref(false)
 const upgrade = ref<PhysicalNode | null>(null)
 const version = ref('')
+const agentUpgradeOpen = ref(false)
+const agentUpgradeNode = ref<PhysicalNode | null>(null)
 const bareVersion = (v?: string) => (v || '').replace(/^v/, '')
 function pending(n: PhysicalNode) {
   const live = bareVersion(n.core_version)
-  return [n.desired_core_version, globalVersion.value].some((v) => v && bareVersion(v) !== live)
+  const effective = bareVersion(n.desired_core_version || globalVersion.value)
+  return !!effective && effective !== live
+}
+function agentPending(n: PhysicalNode) {
+  const live = bareVersion(n.agent_version)
+  const effective = bareVersion(n.desired_agent_version || globalAgentVersion.value)
+  return !!effective && effective !== live
+}
+function openAgentUpgrade(n: PhysicalNode | null = null) {
+  agentUpgradeNode.value = n
+  agentUpgradeOpen.value = true
+}
+const probeBadges: { key: ProbeService; label: string }[] = [
+  { key: 'openai', label: 'AI' },
+  { key: 'claude', label: 'Claude' },
+  { key: 'gemini', label: 'Gemini' },
+  { key: 'netflix', label: 'NF' },
+  { key: 'youtube', label: 'YT' },
+  { key: 'google', label: 'GG' },
+]
+function nodeProbeList(n: PhysicalNode): { key: ProbeService; label: string; result: ProbeResult }[] {
+  if (!n.probes) return []
+  return probeBadges
+    .filter((b) => n.probes?.[b.key])
+    .map((b) => ({ ...b, result: n.probes![b.key]! }))
+}
+function probeNode(n: PhysicalNode) {
+  run(async () => {
+    await api(`admin/nodes/${n.id}/probe`, 'POST')
+    await load()
+  }, `已向 ${n.name} 下发解锁巡检指令`)
 }
 let refreshTimer: number
 onMounted(() => {
@@ -334,9 +373,12 @@ function act(n: PhysicalNode, remove = false) {
 }
 </script>
 <template>
-  <PageHead title="物理节点" description="监测物理服务器、代理核心与 VPS 账单配额。"
-    ><button class="btn primary" @click="edit()"><Plus :size="17" />添加节点</button></PageHead
-  >
+  <PageHead title="物理节点" description="监测物理服务器、代理核心与 VPS 账单配额。">
+    <button class="btn" :disabled="busy || !data.length" @click="openAgentUpgrade(null)">
+      <ArrowUpCircle :size="16" />全量升级 Agent
+    </button>
+    <button class="btn primary" @click="edit()"><Plus :size="17" />添加节点</button>
+  </PageHead>
   <div class="toolbar">
     <div>
       <strong>全部节点 <span class="count">{{ data.length }}</span></strong>
@@ -391,12 +433,18 @@ function act(n: PhysicalNode, remove = false) {
         <div class="node-specs">
           <span><Cpu />{{ n.arch }}</span
           ><span><HardDrive />{{ n.os_type }}</span
-          ><span><Activity />{{ n.endpoint_count }} 条线路</span>
+          ><span><Activity />{{ n.endpoint_count }} 条线路</span
+          ><span title="节点宿主机 TCP ESTABLISHED / UDP 活跃套接字数">TCP {{ n.online ? (n.last_tcp_conns ?? '-') : '-' }} · UDP {{ n.online ? (n.last_udp_conns ?? '-') : '-' }}</span>
         </div>
         <dl class="node-dl">
           <div>
             <dt>Agent 内存</dt>
-            <dd>{{ (n.last_mem_rss_kb / 1024).toFixed(2) }} MB</dd>
+            <dd>{{ (n.last_mem_rss_kb / 1024).toFixed(2) }} MB
+              <span v-if="n.agent_version" class="pill" :class="agentPending(n) ? 'amber' : 'neutral'"
+                :title="'Agent 目标 ' + (n.desired_agent_version || '跟随全网') + ' · 全网目标 ' + (globalAgentVersion || '未设置')">
+                v{{ bareVersion(n.agent_version) }}
+              </span>
+            </dd>
           </div>
           <div>
             <dt>sing-box 核心</dt>
@@ -441,12 +489,27 @@ function act(n: PhysicalNode, remove = false) {
             ><CircleAlert :size="15" />上报错误<span>{{ n.last_error }}</span></span
           >
         </div>
+        <div v-if="nodeProbeList(n).length" class="node-probes" aria-label="AI 与流媒体解锁状态">
+          <span
+            v-for="p in nodeProbeList(n)"
+            :key="p.key"
+            class="pill"
+            :class="p.result.status === 'ok' ? 'mint' : p.result.status === 'restricted' ? 'amber' : p.result.status === 'blocked' ? 'red' : 'neutral'"
+            :title="`${p.label}: ${p.result.status}${p.result.region ? ' (' + p.result.region + ')' : ''}${p.result.latency_ms ? ' · ' + p.result.latency_ms + 'ms' : ''}${p.result.detail ? ' · ' + p.result.detail : ''}`"
+          >{{ p.label }}{{ p.result.region ? ' ' + p.result.region : '' }}</span>
+        </div>
         <footer class="node-footer">
           <button class="btn mini" :disabled="busy" @click="command(n)">
             <Terminal :size="15" />安装命令
           </button>
           <button class="btn mini" :disabled="busy" @click="openUpgrade(n)">
             <ArrowUpCircle :size="15" />核心升级
+          </button>
+          <button class="btn mini" :disabled="busy" @click="openAgentUpgrade(n)">
+            <ArrowUpCircle :size="15" />Agent 升级
+          </button>
+          <button class="btn mini" :disabled="busy" @click="probeNode(n)">
+            <Radar :size="15" />巡检
           </button>
           <button class="btn mini" :disabled="busy" @click="edit(n, true)">
             <SlidersHorizontal :size="15" />校准流量
@@ -638,4 +701,19 @@ function act(n: PhysicalNode, remove = false) {
       </button>
     </div></Modal
   >
+  <AgentUpgradeModal
+    :open="agentUpgradeOpen"
+    :node="agentUpgradeNode"
+    :busy="busy"
+    @close="agentUpgradeOpen = false"
+    @done="load"
+  />
 </template>
+<style scoped>
+.node-probes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 0 6px;
+}
+</style>

@@ -82,10 +82,10 @@ func TestAdminStatusInventoryAndUptime(t *testing.T) {
 	now := time.Now().Unix()
 	hour := now - now%3600 - 3600
 	exec(`INSERT INTO nodes(id,code,name,region,status,node_token,last_seen_at,core_alive) VALUES
-		(1,'jp5','Tokyo','JP','active','secret-1',?,1),
-		(2,'de2','Relay','DE','active','secret-2',?,1),
-		(3,'us1','Idle','US','active','secret-3',?,1),
-		(4,'fr1','Paused','FR','paused_quota','secret-4',?,1)`, now, now, now, now)
+		(1,'landing-a','Tokyo','JP','active','secret-1',?,1),
+		(2,'edge-b','Relay','DE','active','secret-2',?,1),
+		(3,'edge-c','Idle','US','active','secret-3',?,1),
+		(4,'edge-d','Paused','FR','paused_quota','secret-4',?,1)`, now, now, now, now)
 	exec(`INSERT INTO endpoints(id,name,sort_order,physical_node_id,relay_node_id,enabled,protocol,
 		tag_suffix,inbound_tag,listen_port,client_port,client_host,rate_multiplier,tls_key_pem) VALUES
 		(1,'Direct',20,1,NULL,1,'vless','a','a',443,443,'test',1,'secret-a'),
@@ -139,16 +139,18 @@ func TestAdminStatusInventoryAndUptime(t *testing.T) {
 	}
 	checkMetadata(relay, map[string]any{
 		"id": 2.0, "name": "Relay", "protocol": "vless", "region": "JP", "rate_multiplier": 1.5,
-		"enabled": 1.0, "physical_node_code": "jp5", "relay_node_code": "de2", "is_relay": true,
+		"enabled": 1.0, "physical_node_code": "landing-a", "relay_node_code": "edge-b", "is_relay": true,
 		"online": true, "uptime_60h": 37.5, "uptime_30d": 68.75,
 	})
 	physical := nodes[0].(map[string]any)
 	checkMetadata(physical, map[string]any{
-		"id": 1.0, "name": "Tokyo", "code": "jp5", "region": "JP", "status": "active",
+		"id": 1.0, "name": "Tokyo", "code": "landing-a", "region": "JP", "status": "active",
 		"last_seen_at": float64(now), "last_error": "", "core_alive": 1.0,
+		"last_tcp_conns": 0.0, "last_udp_conns": 0.0,
 		"online": true, "uptime_60h": 75.0, "uptime_30d": 87.5,
+		"probe_requested_at": 0.0, "probes": map[string]any{},
 	})
-	if nodes[1].(map[string]any)["code"] != "de2" || nodes[2].(map[string]any)["code"] != "us1" {
+	if nodes[1].(map[string]any)["code"] != "edge-b" || nodes[2].(map[string]any)["code"] != "edge-c" {
 		t.Fatal("expected active nodes with equal sort_order ordered by id, including the idle node")
 	}
 	for _, window := range []struct {

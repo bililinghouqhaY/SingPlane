@@ -18,11 +18,33 @@ import (
 
 var telegramToken = regexp.MustCompile(`^[0-9]+:[A-Za-z0-9_-]+$`)
 
+const (
+	maxNotifierSent  = 2048
+	maxNotifierQueue = 64
+)
+
 type Notifier struct {
 	DB     *sql.DB
 	mu     sync.Mutex
 	sent   map[string]time.Time
+	queue  chan Alert
+	once   sync.Once
 	Client *http.Client
+}
+
+func (n *Notifier) startWorker() {
+	n.once.Do(func() {
+		n.queue = make(chan Alert, maxNotifierQueue)
+		go func() {
+			for a := range n.queue {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				if err := n.send(ctx, a.Message, false); err != nil {
+					log.Printf("Telegram alert: %v", err)
+				}
+				cancel()
+			}
+		}()
+	})
 }
 
 func (n *Notifier) Notify(a Alert) {
@@ -31,27 +53,33 @@ func (n *Notifier) Notify(a Alert) {
 	if n.sent == nil {
 		n.sent = map[string]time.Time{}
 	}
+	var oldestKey string
+	var oldestTime time.Time
 	for k, t := range n.sent {
 		if now.Sub(t) > time.Hour {
 			delete(n.sent, k)
+		} else if oldestKey == "" || t.Before(oldestTime) {
+			oldestKey, oldestTime = k, t
 		}
 	}
 	if _, ok := n.sent[a.Key]; ok {
 		n.mu.Unlock()
 		return
 	}
+	if len(n.sent) >= maxNotifierSent && oldestKey != "" {
+		delete(n.sent, oldestKey)
+	}
 	n.sent[a.Key] = now
 	n.mu.Unlock()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := n.send(ctx, a.Message, false); err != nil {
-			log.Printf("Telegram alert: %v", err)
-		}
-	}()
+	n.startWorker()
+	select {
+	case n.queue <- a:
+	default:
+		log.Printf("Telegram alert queue full; dropped key=%s", a.Key)
+	}
 }
 func (n *Notifier) TestTelegram(ctx context.Context) error {
-	return n.send(ctx, "SingPlane test notification", true)
+	return n.send(ctx, "测试通知", true)
 }
 func (n *Notifier) send(ctx context.Context, msg string, test bool) error {
 	s, err := Settings(ctx, n.DB)
@@ -64,7 +92,7 @@ func (n *Notifier) send(ctx context.Context, msg string, test bool) error {
 	if !telegramToken.MatchString(s["tg_bot_token"]) || s["tg_chat_id"] == "" {
 		return errors.New("configure a Telegram bot token and chat ID")
 	}
-	form := url.Values{"chat_id": {s["tg_chat_id"]}, "text": {msg}}
+	form := url.Values{"chat_id": {s["tg_chat_id"]}, "text": {"SingPlane · " + msg}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.telegram.org/bot"+s["tg_bot_token"]+"/sendMessage", strings.NewReader(form.Encode()))
 	if err != nil {
 		return errors.New("invalid Telegram request")

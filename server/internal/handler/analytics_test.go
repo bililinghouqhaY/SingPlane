@@ -34,7 +34,7 @@ func analyticsFixture(t *testing.T) (*client, *sql.DB, int64) {
 	analyticsExec(t, d, `UPDATE users SET mrs_token='private-mrs',init_password_hash='private-hash' WHERE id=1`)
 	analyticsExec(t, d, `INSERT INTO nodes(id,code,name,region,node_token,last_seen_at,traffic_used_bytes,traffic_quota_bytes,cost_label) VALUES
 		(1,'jp','Tokyo','JP','private-node',unixepoch(),800,1000,'monthly'),
-		(2,'fr','Paris','FR','node2',unixepoch(),50,0,''),
+		(2,'fr','Paris','FR','node-b',unixepoch(),50,0,''),
 		(3,'hk','Hong Kong','HK','node3',0,9500,10000,'')`)
 	analyticsExec(t, d, `INSERT INTO endpoints(id,name,protocol,physical_node_id,relay_node_id,inbound_tag,tag_suffix,listen_port,client_host,client_port,enabled,sort_order)
 		VALUES(1,'direct','vless',1,NULL,'a','a',443,'localhost',443,1,60),

@@ -29,6 +29,9 @@ func main() {
 		log.Fatal(err)
 	}
 	defer database.Close()
+	if err := service.MigrateAnyTLSSchema(context.Background(), database); err != nil {
+		log.Fatal(err)
+	}
 	router, err := handler.New(database, c)
 	if err != nil {
 		log.Fatal(err)
@@ -41,7 +44,7 @@ func main() {
 		defer close(uptimeDone)
 		service.CollectUptime(ctx, database)
 	}()
-	server := http.Server{Addr: c.Listen, Handler: router, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 90 * time.Second}
+	server := http.Server{Addr: c.Listen, Handler: router, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 << 10}
 	done := make(chan struct{})
 	go func() {
 		<-ctx.Done()

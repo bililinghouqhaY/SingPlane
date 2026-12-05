@@ -68,9 +68,52 @@ export function templateProviderError(yaml: string) {
   }
 }
 
+export function mergeByName<T>(base: T[], extra: T[], key: (item: T) => string): T[] {
+  const out: T[] = []
+  const index = new Map<string, number>()
+  for (const list of [base, extra]) {
+    for (const item of list) {
+      const name = key(item)
+      const existing = index.get(name)
+      if (existing !== undefined && name !== '') {
+        out[existing] = item
+      } else {
+        if (name !== '') index.set(name, out.length)
+        out.push(item)
+      }
+    }
+  }
+  return out
+}
+
+export function reorderByName<T>(items: T[], order: string[] | undefined, key: (item: T) => string): T[] {
+  if (!order?.length || items.length <= 1) return items
+  const byName = new Map<string, T>()
+  for (const item of items) {
+    const name = key(item)
+    if (name !== '') byName.set(name, item)
+  }
+  const out: T[] = []
+  const seen = new Set<string>()
+  for (const name of order) {
+    if (!name || seen.has(name)) continue
+    const item = byName.get(name)
+    if (item !== undefined) {
+      out.push(item)
+      seen.add(name)
+    }
+  }
+  for (const item of items) {
+    const name = key(item)
+    if (name === '' || !seen.has(name)) out.push(item)
+  }
+  return out
+}
+
 export function normalizeOverride(override: UserMRSOverride) {
-  for (const key of ['proxy_providers', 'custom_proxies', 'extra_groups', 'disabled_groups',
-    'extra_rules', 'disabled_rules', 'extra_rule_providers', 'extra_fake_ip_filter',
+  for (const key of ['proxy_providers', 'disabled_providers', 'custom_proxies', 'disabled_custom_proxies',
+    'custom_proxy_order', 'extra_groups', 'disabled_groups', 'group_order', 'extra_rules', 'disabled_rules',
+    'extra_rule_providers', 'disabled_rule_providers', 'extra_fake_ip_filter',
     'extra_nameserver_policy', 'extra_hosts'] as const) {
     override[key] ??= []
   }
@@ -80,7 +123,7 @@ export function normalizeOverride(override: UserMRSOverride) {
 
 const hidden = '<REDACTED>'
 export function redactPreviewText(text: string) {
-  return /[a-z][a-z\d+.-]*:\/\/|(?:^|\/)(?:mrs|sub)\/[^/\s]+/i.test(text) ? hidden : text
+  return /(?:^|[^a-z\d+.-])[a-z][a-z\d+.-]{0,31}:\/\/|(?:^|\/)(?:mrs|sub)\/[^/\s]+/i.test(text) ? hidden : text
 }
 function redactValues(value: unknown): unknown {
   if (typeof value === 'string') return redactPreviewText(value)
@@ -88,7 +131,7 @@ function redactValues(value: unknown): unknown {
   if (value && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [
       redactPreviewText(key),
-      /^(?:url|headers?|password|token|uuid|authorization|cookie|private-key)$/i.test(key) ? hidden : redactValues(item),
+      /^(?:url|headers?|password|obfs-password|shadow-tls-password|restls-password|token|access-token|uuid|authorization|proxy-authorization|cookie|private-key|private_key|private-key-passphrase|psk|pre-shared-key|auth|auth-str|auth_str|api-key|x-api-key|secret|client-secret|authentication)$/i.test(key) ? hidden : redactValues(item),
     ]))
   }
   return value

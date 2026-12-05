@@ -40,16 +40,17 @@ type BackupStats struct {
 }
 
 type Backup struct {
-	Format    string                    `json:"format"`
-	Scope     string                    `json:"scope"`
-	CreatedAt int64                     `json:"created_at"`
-	SHA256    string                    `json:"sha256,omitempty"`
-	Settings  map[string]string         `json:"settings"`
-	Nodes     []db.Record               `json:"nodes"`
-	Endpoints []db.Record               `json:"endpoints"`
-	Users     []db.Record               `json:"users"`
-	Overrides map[string]backupOverride `json:"user_mrs_configs"`
-	Releases  []db.Record               `json:"singbox_releases"`
+	Format        string                    `json:"format"`
+	Scope         string                    `json:"scope"`
+	CreatedAt     int64                     `json:"created_at"`
+	SHA256        string                    `json:"sha256,omitempty"`
+	Settings      map[string]string         `json:"settings"`
+	Nodes         []db.Record               `json:"nodes"`
+	Endpoints     []db.Record               `json:"endpoints"`
+	Users         []db.Record               `json:"users"`
+	Overrides     map[string]backupOverride `json:"user_mrs_configs"`
+	Releases      []db.Record               `json:"singbox_releases"`
+	AgentReleases []db.Record               `json:"agent_releases,omitempty"`
 }
 
 type backupOverride struct {

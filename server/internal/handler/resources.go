@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/go-chi/chi/v5"
+	"maps"
 	"modernc.org/sqlite"
 	"net/http"
 	"net/url"
@@ -17,18 +19,17 @@ import (
 	"singplane/server/internal/db"
 	"singplane/server/internal/service"
 	"slices"
-	"sort"
 	"strings"
 )
 
 type resource struct{ list, create, update string }
 
-const endpointFields = "name protocol physical_node_id relay_node_id inbound_tag tag_suffix listen_addr listen_port client_host client_port tls_sni tls_cert_pem tls_key_pem tls_alpn skip_cert_verify reality_public_key reality_private_key reality_short_id reality_handshake_server reality_handshake_port vless_flow hy2_obfs hy2_obfs_password hy2_up_mbps hy2_down_mbps allow_normal allow_silver allow_gold rate_multiplier sort_order enabled"
-const nodeOptions = "name region arch os_type traffic_quota_bytes traffic_used_bytes overhead_factor billing_reset_day traffic_reset_day billing_expire_at cost_label status auto_pause_percent base_config_json desired_core_version sort_order"
+const endpointFields = "name protocol physical_node_id relay_node_id relay_managed relay_listen_port relay_target_host relay_target_port inbound_tag tag_suffix listen_addr listen_port client_host client_port tls_sni tls_cert_pem tls_key_pem tls_alpn skip_cert_verify reality_public_key reality_private_key reality_short_id reality_handshake_server reality_handshake_port vless_flow hy2_obfs hy2_obfs_password hy2_up_mbps hy2_down_mbps anytls_padding_scheme allow_normal allow_silver allow_gold rate_multiplier sort_order enabled"
+const nodeOptions = "name region arch os_type traffic_quota_bytes traffic_used_bytes overhead_factor billing_reset_day traffic_reset_day billing_expire_at cost_label status auto_pause_percent base_config_json desired_core_version desired_agent_version sort_order"
 const userOptions = "tier traffic_limit_bytes upload_bytes download_bytes reset_day expire_at status remark"
 
 var resources = map[string]resource{
-	"users":     {"SELECT * FROM users ORDER BY id", "uid username sub_token mrs_token proxy_uuid hy2_password " + userOptions, userOptions},
+	"users":     {"SELECT * FROM users ORDER BY id", "uid username sub_token mrs_token proxy_uuid hy2_password anytls_password " + userOptions, userOptions},
 	"nodes":     {`SELECT n.*,last_seen_at>=unixepoch()-180 AS online,coalesce(100.0*traffic_used_bytes/nullif(traffic_quota_bytes,0),0) AS used_percent,(SELECT count(*) FROM endpoints WHERE physical_node_id=n.id OR relay_node_id=n.id) AS endpoint_count FROM nodes n ORDER BY n.sort_order,n.id`, "code node_token core_type " + nodeOptions, nodeOptions},
 	"endpoints": {`SELECT e.*,p.code AS physical_node_code,p.name AS physical_node_name,r.code AS relay_node_code,r.name AS relay_node_name FROM endpoints e JOIN nodes p ON p.id=e.physical_node_id LEFT JOIN nodes r ON r.id=e.relay_node_id ORDER BY e.sort_order,e.id`, endpointFields, endpointFields},
 }
@@ -48,15 +49,31 @@ func redact(row db.Record, includeNodeToken bool) db.Record {
 	}
 	return row
 }
+func redactUserSecrets(row db.Record) db.Record {
+	delete(row, "sub_token")
+	delete(row, "mrs_token")
+	delete(row, "proxy_uuid")
+	delete(row, "hy2_password")
+	delete(row, "anytls_password")
+	return row
+}
 func (a *API) list(r *http.Request, table string, s resource) (any, error) {
 	rows, err := db.Rows(r.Context(), a.db, s.list)
+	var probes map[int64]map[string]service.ProbeResult
+	if err == nil && table == "nodes" {
+		probes, err = service.NodeProbesMap(r.Context(), a.db)
+	}
 	for _, row := range rows {
 		redact(row, false)
 		if table == "users" {
-			delete(row, "sub_token")
-			delete(row, "mrs_token")
-			delete(row, "proxy_uuid")
-			delete(row, "hy2_password")
+			redactUserSecrets(row)
+		}
+		if table == "nodes" {
+			if id, ok := row["id"].(int64); ok && probes[id] != nil {
+				row["probes"] = probes[id]
+			} else {
+				row["probes"] = map[string]service.ProbeResult{}
+			}
 		}
 		for _, k := range []string{"online", "core_alive"} {
 			if v, ok := row[k].(int64); ok {
@@ -178,7 +195,7 @@ func (a *API) save(r *http.Request, table string, s resource, create bool) (any,
 	if create {
 		allowed = s.create
 		if table == "users" {
-			for _, k := range []string{"uid", "sub_token", "mrs_token", "proxy_uuid", "hy2_password"} {
+			for _, k := range []string{"uid", "sub_token", "mrs_token", "proxy_uuid", "hy2_password", "anytls_password"} {
 				if fields[k] == nil || fields[k] == "" {
 					switch k {
 					case "uid":
@@ -196,14 +213,13 @@ func (a *API) save(r *http.Request, table string, s resource, create bool) (any,
 		}
 	}
 	writable := strings.Fields(allowed)
-	keys := make([]string, 0, len(fields))
 	for k, v := range fields {
 		if !slices.Contains(writable, k) {
 			return nil, bad("unsupported field: " + k)
 		}
 		switch t := v.(type) {
 		case nil:
-			if k != "relay_node_id" {
+			if k != "relay_node_id" && k != "relay_target_host" && k != "relay_target_port" && k != "relay_listen_port" && k != "relay_managed" {
 				return nil, bad(k + " cannot be null")
 			}
 		case string, bool:
@@ -223,15 +239,38 @@ func (a *API) save(r *http.Request, table string, s resource, create bool) (any,
 			if raw, ok := v.(string); !ok || !validCertificatePEM(raw) {
 				return nil, bad("tls_cert_pem must contain PEM-encoded X.509 certificates")
 			}
+		case "reality_handshake_server":
+			raw, ok := v.(string)
+			if !ok {
+				return nil, bad("reality_handshake_server must be a string")
+			}
+			normalized, err := service.NormalizeRealityHandshakeServer(raw)
+			if err != nil {
+				return nil, bad(err.Error())
+			}
+			fields[k] = normalized
+		case "inbound_tag":
+			raw, ok := v.(string)
+			if !ok || strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw)), "singplane-relay-") {
+				return nil, bad("inbound_tag cannot use reserved singplane-relay- prefix")
+			}
 		case "rate_multiplier":
 			n, ok := v.(json.Number)
 			f, err := n.Float64()
 			if !ok || err != nil || f < 0.01 || f > 100 {
 				return nil, bad("rate_multiplier must be between 0.01 and 100")
 			}
-		case "desired_core_version", "sub_token", "mrs_token":
+		case "desired_core_version", "desired_agent_version", "sub_token", "mrs_token", "anytls_password":
 			if _, ok := v.(string); !ok {
 				return nil, bad(k + " must be a string")
+			}
+		case "anytls_padding_scheme":
+			raw, ok := v.(string)
+			if !ok {
+				return nil, bad("anytls_padding_scheme must be a string")
+			}
+			if _, err := service.ParseAnyTLSPaddingScheme(raw); err != nil {
+				return nil, bad(err.Error())
 			}
 		case "traffic_used_bytes", "upload_bytes", "download_bytes":
 			if n, ok := fields[k].(int64); !ok || n < 0 {
@@ -245,12 +284,35 @@ func (a *API) save(r *http.Request, table string, s resource, create bool) (any,
 				return nil, bad("base_config_json must contain a JSON object")
 			}
 		}
-		keys = append(keys, k)
 	}
-	if len(keys) == 0 {
+	if len(fields) == 0 {
 		return nil, bad("no fields supplied")
 	}
-	sort.Strings(keys)
+	calibrate := (table == "users" || table == "nodes") && (create || fields["status"] == "active" ||
+		fields["traffic_used_bytes"] != nil || fields["upload_bytes"] != nil || fields["download_bytes"] != nil ||
+		fields["traffic_limit_bytes"] != nil || fields["traffic_quota_bytes"] != nil || fields["auto_pause_percent"] != nil)
+	var q db.Querier = a.db
+	var tx *sql.Tx
+	if calibrate || table == "users" || table == "endpoints" {
+		var err error
+		tx, err = a.db.BeginTx(r.Context(), nil)
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		if table == "users" && !create {
+			if _, err := db.UserUID(r.Context(), tx, chi.URLParam(r, "id"), r.URL.Query().Get("expected_uid")); err != nil {
+				return nil, err
+			}
+		}
+		q = tx
+	}
+	if table == "endpoints" {
+		if err := validateEndpointRelay(r, tx, fields, create); err != nil {
+			return nil, err
+		}
+	}
+	keys := slices.Sorted(maps.Keys(fields))
 	args := make([]any, 0, len(keys)+1)
 	for _, k := range keys {
 		args = append(args, fields[k])
@@ -274,29 +336,147 @@ func (a *API) save(r *http.Request, table string, s resource, create bool) (any,
 		stmt = "UPDATE " + table + " SET " + strings.Join(assign, ",") + " WHERE id=?"
 		args = append(args, chi.URLParam(r, "id"))
 	}
-	if (table == "users" || table == "nodes") && (create || fields["status"] == "active" ||
-		fields["traffic_used_bytes"] != nil || fields["upload_bytes"] != nil || fields["download_bytes"] != nil ||
-		fields["traffic_limit_bytes"] != nil || fields["traffic_quota_bytes"] != nil || fields["auto_pause_percent"] != nil) {
-		return a.calibrate(r, table, fields, stmt, args, create)
+	if calibrate {
+		return a.calibrate(r, tx, table, fields, stmt, args, create)
 	}
-	rows, err := db.Rows(r.Context(), a.db, stmt+" RETURNING *", args...)
+	rows, err := db.Rows(r.Context(), q, stmt+" RETURNING *", args...)
 	if err != nil {
 		return nil, dbError(err)
 	}
 	if len(rows) == 0 {
 		return nil, sql.ErrNoRows
 	}
-	return redact(rows[0], create && table == "nodes"), nil
+	if table == "endpoints" {
+		if err := validateAnyTLSEndpoint(rows[0]); err != nil {
+			return nil, err
+		}
+	}
+	res := redact(rows[0], create && table == "nodes")
+	if table == "users" {
+		if !create {
+			redactUserSecrets(res)
+		} else {
+			delete(res, "anytls_password")
+		}
+	}
+	if tx != nil {
+		return res, tx.Commit()
+	}
+	return res, nil
+}
+
+func validateEndpointRelay(r *http.Request, tx *sql.Tx, fields db.Record, create bool) error {
+	current := db.Record{"relay_managed": int64(0), "enabled": int64(1)}
+	if !create {
+		rows, err := db.Rows(r.Context(), tx, `SELECT id, protocol, enabled, physical_node_id, listen_port,
+			relay_node_id, relay_managed, relay_listen_port, relay_target_host, client_port FROM endpoints WHERE id=?`, chi.URLParam(r, "id"))
+		if err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return sql.ErrNoRows
+		}
+		current = rows[0]
+	}
+	maps.Copy(current, fields)
+	if current["relay_node_id"] == nil {
+		fields["relay_managed"], fields["relay_target_host"], fields["relay_target_port"] = 0, "", 0
+		fields["relay_listen_port"] = 0
+		current["relay_managed"] = int64(0)
+		return validateRelayPorts(r, tx, current)
+	}
+	switch current["relay_managed"] {
+	case true, int64(1):
+		fields["relay_managed"] = int64(1)
+	case false, int64(0):
+		fields["relay_managed"] = int64(0)
+	default:
+		return bad("relay_managed must be true, false, 0 or 1")
+	}
+	for _, key := range []string{"relay_listen_port", "relay_target_port"} {
+		if v, supplied := fields[key]; supplied {
+			if port, ok := v.(int64); !ok || port < 0 || port > 65535 {
+				return bad(key + " must be an integer between 0 and 65535")
+			}
+		}
+	}
+	if v, supplied := fields["relay_target_host"]; supplied {
+		if _, ok := v.(string); !ok {
+			return bad("relay_target_host must be a string")
+		}
+	}
+	if fields["relay_managed"] == int64(1) {
+		host, _ := current["relay_target_host"].(string)
+		normalized, err := service.NormalizeRelayTargetHost(host)
+		if err != nil {
+			return bad(err.Error())
+		}
+		fields["relay_target_host"] = normalized
+	}
+	current["relay_managed"] = fields["relay_managed"]
+	return validateRelayPorts(r, tx, current)
+}
+
+func validateRelayPorts(r *http.Request, tx *sql.Tx, e db.Record) error {
+	relayListen := e["client_port"]
+	if port, _ := e["relay_listen_port"].(int64); port > 0 {
+		relayListen = port
+	}
+	isUDP := e["protocol"] == "hysteria2"
+	isEnabled := e["enabled"] == true || e["enabled"] == int64(1)
+	if isEnabled && !isUDP {
+		if lp, _ := e["listen_port"].(int64); lp == 10085 {
+			return bad("TCP listen_port 10085 is reserved for sing-box stats API")
+		}
+		if e["relay_managed"] == int64(1) {
+			if rp, _ := relayListen.(int64); rp == 10085 {
+				return bad("TCP relay_listen_port 10085 is reserved for sing-box stats API")
+			}
+		}
+	}
+	var conflict bool
+	err := tx.QueryRowContext(r.Context(), `WITH listeners AS (
+		SELECT physical_node_id, listen_port, relay_managed, relay_node_id,
+			coalesce(nullif(relay_listen_port,0),client_port) AS local_relay_port
+		FROM endpoints WHERE enabled=1 AND id IS NOT :id AND (protocol='hysteria2')=:udp
+	) SELECT CAST(:enabled AS NUMERIC)=1 AND EXISTS (
+		SELECT 1 FROM listeners WHERE (
+			(physical_node_id=:landing AND listen_port=CAST(:listen AS NUMERIC))
+			OR (relay_managed=1 AND relay_node_id=:landing AND local_relay_port=CAST(:listen AS NUMERIC))
+			OR (:managed=1 AND physical_node_id=:relay AND listen_port=:relayListen)
+			OR (:managed=1 AND relay_managed=1 AND relay_node_id=:relay AND local_relay_port=CAST(:relayListen AS NUMERIC))
+		))`, sql.Named("enabled", e["enabled"]), sql.Named("id", e["id"]), sql.Named("udp", isUDP),
+		sql.Named("landing", e["physical_node_id"]), sql.Named("listen", e["listen_port"]), sql.Named("managed", e["relay_managed"]),
+		sql.Named("relay", e["relay_node_id"]), sql.Named("relayListen", relayListen)).Scan(&conflict)
+	if err != nil {
+		return err
+	}
+	if conflict {
+		return bad("endpoint or managed relay listener conflicts with another endpoint on the same node, network and port")
+	}
+	return nil
+}
+
+func validateAnyTLSEndpoint(fields db.Record) error {
+	proto, _ := fields["protocol"].(string)
+	cert, _ := fields["tls_cert_pem"].(string)
+	key, _ := fields["tls_key_pem"].(string)
+	if proto != "anytls" {
+		return nil
+	}
+	if strings.TrimSpace(cert) == "" || strings.TrimSpace(key) == "" {
+		return bad("AnyTLS endpoint requires tls_cert_pem and tls_key_pem")
+	}
+	if _, err := tls.X509KeyPair([]byte(cert), []byte(key)); err != nil {
+		return bad("AnyTLS tls_cert_pem and tls_key_pem do not form a valid key pair")
+	}
+	return nil
 }
 
 // Evaluate thresholds against the saved quota and both saved counters in the same write transaction.
-func (a *API) calibrate(r *http.Request, table string, fields db.Record, stmt string, args []any, create bool) (any, error) {
+func (a *API) calibrate(r *http.Request, tx *sql.Tx, table string, fields db.Record, stmt string, args []any, create bool) (any, error) {
 	ctx := r.Context()
-	tx, err := a.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
+	var err error
 	if create && table == "users" {
 		if fields["sub_token"] == fields["mrs_token"] {
 			return nil, apiError{409, "subscription tokens must be distinct"}
@@ -337,7 +517,15 @@ func (a *API) calibrate(r *http.Request, table string, fields db.Record, stmt st
 	if len(rows) == 0 {
 		return nil, sql.ErrNoRows
 	}
-	return redact(rows[0], create && table == "nodes"), tx.Commit()
+	res := redact(rows[0], create && table == "nodes")
+	if table == "users" {
+		if !create {
+			redactUserSecrets(res)
+		} else {
+			delete(res, "anytls_password")
+		}
+	}
+	return res, tx.Commit()
 }
 func (a *API) deleteUser(r *http.Request) (any, error) {
 	ctx, id := r.Context(), chi.URLParam(r, "id")

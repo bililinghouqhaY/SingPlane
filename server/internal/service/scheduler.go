@@ -62,6 +62,15 @@ func maintain(ctx context.Context, tx *sql.Tx, now time.Time) error {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM agent_reports WHERE received_at<?", now.AddDate(0, 0, -7).Unix()); err != nil {
 			return err
 		}
+		if err := PruneSubAudit(ctx, tx, now); err != nil {
+			return err
+		}
+		if err := PruneSecurityDefense(ctx, tx, now); err != nil {
+			return err
+		}
+		if err := PruneActiveSessions(ctx, tx, now); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, "UPDATE users SET status='expired', updated_at=? WHERE expire_at>0 AND expire_at<=? AND status IN ('active','exceeded')", now.Unix(), now.Unix()); err != nil {
 		return err

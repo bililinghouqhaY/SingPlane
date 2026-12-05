@@ -72,6 +72,14 @@ func subscriptionHost(subDomain, subBaseURL, reqHost string) string {
 }
 
 func subscriptionURLs(r *http.Request, q db.Querier, userID any, expectedUID string) (db.Record, error) {
+	links, err := memberSubscriptionLinks(r, q, userID, expectedUID)
+	if err != nil {
+		return nil, err
+	}
+	return db.Record{"sub_url": links["sub_url"], "mrs_url": links["mrs_url"], "mrs_enabled": links["mrs_enabled"]}, nil
+}
+
+func memberSubscriptionLinks(r *http.Request, q db.Querier, userID any, expectedUID string) (db.Record, error) {
 	var uid, subToken, mrsToken, host, baseURL string
 	var enabled bool
 	err := q.QueryRowContext(r.Context(), `SELECT u.uid,u.sub_token,u.mrs_token,COALESCE(m.enabled,1),
@@ -85,26 +93,19 @@ func subscriptionURLs(r *http.Request, q db.Querier, userID any, expectedUID str
 		return nil, apiError{409, "user identity has changed"}
 	}
 	host = subscriptionHost(host, baseURL, r.Host)
-	return db.Record{"sub_url": subURL(host, subToken), "mrs_url": mrsURL(host, mrsToken, enabled), "mrs_enabled": enabled}, nil
+	mrs := mrsURL(host, mrsToken, enabled)
+	links := db.Record{"mrs_url": mrs, "mrs_enabled": enabled, "mrs_clash_import_url": ""}
+	if mrs != "" {
+		links["mrs_clash_import_url"] = "clash://install-config?url=" + url.QueryEscape(mrs)
+	}
+	for key, value := range service.BuildSubscriptionLinks("https://"+host, subToken) {
+		links[key] = value
+	}
+	return links, nil
 }
 
 func subURL(domain, token string) string {
 	return "https://" + domain + "/sub/" + url.PathEscape(token)
-}
-func subscriptionLinks(r *http.Request, tx *sql.Tx, userID int64) (db.Record, error) {
-	links, err := subscriptionURLs(r, tx, userID, "")
-	if err != nil {
-		return nil, err
-	}
-	importURL := func(raw string) string {
-		if raw == "" {
-			return ""
-		}
-		return "clash://install-config?url=" + url.QueryEscape(raw)
-	}
-	links["clash_import_url"] = importURL(links["sub_url"].(string))
-	links["mrs_clash_import_url"] = importURL(links["mrs_url"].(string))
-	return links, nil
 }
 func (a *API) me(r *http.Request, tx *sql.Tx, u *auth.Member) (any, error) {
 	ctx := r.Context()
@@ -113,7 +114,7 @@ func (a *API) me(r *http.Request, tx *sql.Tx, u *auth.Member) (any, error) {
 		return nil, err
 	}
 	member := users[0]
-	result, err := subscriptionLinks(r, tx, u.ID)
+	result, err := memberSubscriptionLinks(r, tx, u.ID, r.URL.Query().Get("expected_uid"))
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +172,7 @@ func (a *API) rotateMemberToken(r *http.Request, tx *sql.Tx, u *auth.Member) (an
 	if _, err := rotateTokens(r, tx, u.ID, u.UID); err != nil {
 		return nil, err
 	}
-	return subscriptionLinks(r, tx, u.ID)
+	return memberSubscriptionLinks(r, tx, u.ID, u.UID)
 }
 func (a *API) removeMemberPasskey(r *http.Request, tx *sql.Tx, u *auth.Member) (any, error) {
 	return db.Record{"ok": true}, deletePasskey(r, tx, "user_passkey_credentials", "user_id", u.ID)

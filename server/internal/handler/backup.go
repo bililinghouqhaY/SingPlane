@@ -2,7 +2,9 @@ package handler
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
@@ -13,6 +15,20 @@ import (
 	"singplane/server/internal/service"
 )
 
+// Some consumers translate read failures to credential or decoding errors.
+type limitedRequestBody struct {
+	io.ReadCloser
+	oversized *http.MaxBytesError
+}
+
+func (b *limitedRequestBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		errors.As(err, &b.oversized)
+	}
+	return n, err
+}
+
 func requestBodyLimit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		limit := int64(4 << 20)
@@ -20,7 +36,7 @@ func requestBodyLimit(next http.Handler) http.Handler {
 			// The wire representation includes base64 padding and the JSON fields.
 			limit = int64(base64.StdEncoding.EncodedLen(service.MaxBackupFile)) + 64<<10
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, limit)
+		r.Body = &limitedRequestBody{ReadCloser: http.MaxBytesReader(w, r.Body, limit)}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -131,7 +147,7 @@ func (a *API) restoreSnapshot(_ http.ResponseWriter, r *http.Request) (any, erro
 	if err != nil {
 		return nil, err
 	}
-	return service.RestoreBackup(r.Context(), a.db, b, body.Scope, backupAdmin(r))
+	return a.restoreBackup(r, b, body.Scope)
 }
 
 type backupFileRequest struct {
@@ -140,11 +156,17 @@ type backupFileRequest struct {
 }
 
 func (f backupFileRequest) read(r *http.Request) (*service.Backup, service.BackupInspection, error) {
-	if len(f.Data) == 0 || len(f.Data) > base64.StdEncoding.EncodedLen(service.MaxBackupFile) {
+	if len(f.Data) > base64.StdEncoding.EncodedLen(service.MaxBackupFile) {
+		return nil, service.BackupInspection{}, &http.MaxBytesError{Limit: service.MaxBackupFile}
+	}
+	if len(f.Data) == 0 {
 		return nil, service.BackupInspection{}, bad("expected a backup file of at most 10 MiB")
 	}
 	data, err := base64.StdEncoding.DecodeString(f.Data)
-	if err != nil || len(data) > service.MaxBackupFile {
+	if len(data) > service.MaxBackupFile {
+		return nil, service.BackupInspection{}, &http.MaxBytesError{Limit: service.MaxBackupFile}
+	}
+	if err != nil {
 		return nil, service.BackupInspection{}, bad("invalid or oversized base64 backup")
 	}
 	return service.DecodeBackup(r.Context(), data, f.Passphrase)
@@ -178,5 +200,16 @@ func (a *API) importBackup(_ http.ResponseWriter, r *http.Request) (any, error) 
 	if info.NeedsPassphrase {
 		return nil, bad("passphrase required")
 	}
-	return service.RestoreBackup(r.Context(), a.db, b, body.Scope, backupAdmin(r))
+	return a.restoreBackup(r, b, body.Scope)
+}
+
+func (a *API) restoreBackup(r *http.Request, b *service.Backup, scope string) (service.RestoreResult, error) {
+	a.settingsMu.Lock()
+	defer a.settingsMu.Unlock()
+	result, err := service.RestoreBackup(r.Context(), a.db, b, scope, backupAdmin(r))
+	if err == nil && (scope == "full" || scope == "" && b.Scope == "full") {
+		a.secGuard().InvalidateCache()
+		_ = a.auth.ReloadMemberDescriptors()
+	}
+	return result, err
 }

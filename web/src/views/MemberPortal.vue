@@ -15,6 +15,7 @@ import {
   KeyRound,
   Link2,
   Network,
+  QrCode,
   RotateCw,
 } from 'lucide-vue-next'
 import { api, copyText, errorText, notify, useAction } from '../lib/api'
@@ -26,9 +27,10 @@ import LoadState from '../components/LoadState.vue'
 import StatusUptimeBar from '../components/StatusUptimeBar.vue'
 import UsageBar from '../components/UsageBar.vue'
 import MeshSurface from '../components/MeshSurface.vue'
+import QrCodeModal from '../components/QrCodeModal.vue'
 
 const props = defineProps<{ uid: string }>()
-type SubscriptionLinks = Pick<MemberProfile, 'sub_url' | 'clash_import_url' | 'mrs_enabled' | 'mrs_url' | 'mrs_clash_import_url'>
+type SubscriptionLinks = Omit<MemberProfile, 'user' | 'passkeys' | 'endpoints' | 'status_summary'>
 const data = ref<MemberProfile | null>(null)
 const loading = ref(true)
 const error = ref('')
@@ -43,6 +45,8 @@ async function load() {
     const profile = await api<MemberProfile>('portal/me')
     if (request === profileRequest) {
       if (profile.user.uid && profile.user.uid !== props.uid) throw new Error('成员账户已变更，请刷新页面')
+      if (data.value && (data.value.sub_url !== profile.sub_url || data.value.mrs_url !== profile.mrs_url ||
+        data.value.mrs_enabled !== profile.mrs_enabled)) invalidate()
       data.value = profile
     }
   } catch (e) {
@@ -62,11 +66,22 @@ const used = computed(
 )
 const device = ref('')
 type Subscription = 'sub' | 'mrs'
+const formats = {
+  mihomo: { label: 'Mihomo / Clash', field: 'sub_url', importField: 'clash_import_url', scheme: 'clash:', client: 'Clash / Mihomo' },
+  singbox: { label: 'sing-box', field: 'sub_singbox_url', importField: 'singbox_import_url', scheme: 'sing-box:', client: 'sing-box' },
+  base64: { label: '通用 Base64', field: 'sub_base64_url', importField: 'shadowrocket_import_url', scheme: 'sub:', client: 'Shadowrocket' },
+  uri: { label: '节点链接', field: 'sub_uri_url', importField: 'shadowrocket_import_url', scheme: 'sub:', client: 'Shadowrocket（Base64）' },
+} as const
+type Format = keyof typeof formats
+const format = ref<Format>('mihomo')
+type QrTarget = { id: string; label: string; url: string }
+const qrModal = ref<{ targets: QrTarget[]; initial: string }>()
 const revealed = ref<{ kind: Subscription; url: string }>()
 let revealTimer: number | undefined
 const { guard, invalidate } = useSecretLifetime(() => {
   window.clearTimeout(revealTimer)
   revealed.value = undefined
+  qrModal.value = undefined
 })
 const granularity = ref<'hour' | 'day'>('hour')
 const summary = computed(() => data.value?.status_summary)
@@ -84,7 +99,7 @@ const subscriptions = computed(() => {
   if (!profile) return []
   const links = [{
     id: 'sub' as const, title: '标准节点订阅 (/sub/)', rotateLabel: '轮换标准订阅链接',
-    copyLabel: '复制链接', importLabel: '一键导入 Clash / Mihomo',
+    copyLabel: '复制链接', importLabel: '一键导入 ' + formats[format.value].client,
   }]
   const mrs = {
     id: 'mrs' as const, title: 'MRS 聚合订阅 (/mrs/)', rotateLabel: '轮换 MRS 订阅链接',
@@ -155,17 +170,14 @@ function rotate(scope: Subscription) {
     : '仅轮换 MRS 聚合订阅链接（标准订阅链接保持不变）'
   if (!window.confirm(message)) return
   return run(async () => {
-    if (revealed.value?.kind === scope) invalidate()
+    if (revealed.value?.kind === scope || qrModal.value) invalidate()
     const expectedUID = props.uid
     await verifyMember()
     if (ended || props.uid !== expectedUID) return
     const links = await api<SubscriptionLinks>('portal/rotate-token', 'POST', { expected_uid: expectedUID, scope })
     if (ended || props.uid !== expectedUID) return
-    if (revealed.value?.kind === scope) invalidate()
-    if (data.value) {
-      const { sub_url, clash_import_url, mrs_enabled, mrs_url, mrs_clash_import_url } = links
-      Object.assign(data.value, { sub_url, clash_import_url, mrs_enabled, mrs_url, mrs_clash_import_url })
-    }
+    if (revealed.value?.kind === scope || qrModal.value) invalidate()
+    if (data.value) Object.assign(data.value, links)
     notify(scope === 'sub' ? '标准订阅链接已轮换' : 'MRS 订阅链接已轮换')
   })
 }
@@ -183,7 +195,33 @@ function removeKey(key: Passkey) {
     await load()
   }, '安全密钥已移除')
 }
-function subscriptionAction(kind: Subscription, action: 'reveal' | 'copy' | 'import') {
+function usableLink(raw: string | undefined, scheme: string) {
+  if (!raw) return false
+  try { return new URL(raw).protocol === scheme }
+  catch { return false }
+}
+function qrTargets(profile: MemberProfile) {
+  const targets: QrTarget[] = []
+  function add(id: string, label: string, raw: string | undefined, scheme = 'https:') {
+    if (raw && usableLink(raw, scheme)) targets.push({ id, label, url: raw })
+  }
+  add('mihomo', formats.mihomo.label, profile.sub_url)
+  if (profile.mrs_enabled) add('mrs', 'MRS 聚合', profile.mrs_url)
+  add('singbox', formats.singbox.label, profile.sub_singbox_url)
+  add('shadowrocket', 'Shadowrocket 一键导入', profile.shadowrocket_import_url, 'sub:')
+  add('base64', formats.base64.label, profile.sub_base64_url)
+  add('uri', formats.uri.label, profile.sub_uri_url)
+  return targets
+}
+function copyQrTarget(url: string) {
+  if (document.hidden || !qrModal.value?.targets.some(target => target.url === url)) return
+  const current = guard()
+  run(async () => {
+    await copyText(url)
+    if (current()) notify('订阅链接已复制')
+  })
+}
+function subscriptionAction(kind: Subscription, action: 'reveal' | 'copy' | 'import' | 'qr') {
   if (action === 'reveal' && revealed.value?.kind === kind) return invalidate()
   run(async () => {
     invalidate()
@@ -194,13 +232,20 @@ function subscriptionAction(kind: Subscription, action: 'reveal' | 'copy' | 'imp
       throw new Error('成员账户已变更，请刷新页面')
     if (!profile.user.uid) await verifyMember()
     if (!current()) return
-    const url = kind === 'sub' ? profile.sub_url : profile.mrs_enabled && profile.mrs_url
-    if (!url || new URL(url).protocol !== 'https:') throw new Error('订阅链接暂不可用')
+    const entry = formats[format.value]
+    const url = kind === 'sub' ? profile[entry.field] : profile.mrs_enabled && profile.mrs_url
+    if (!url || !usableLink(url, 'https:')) throw new Error('订阅链接暂不可用')
     if (action === 'copy') {
       await copyText(url)
       if (current()) notify('订阅链接已复制')
     } else if (action === 'import') {
-      window.location.assign('clash://install-config?url=' + encodeURIComponent(url))
+      const importUrl = kind === 'sub' ? profile[entry.importField] : profile.mrs_clash_import_url
+      if (!importUrl || !usableLink(importUrl, kind === 'sub' ? entry.scheme : 'clash:'))
+        throw new Error('导入链接暂不可用')
+      window.location.assign(importUrl)
+    } else if (action === 'qr') {
+      qrModal.value = { targets: qrTargets(profile), initial: kind === 'mrs' ? 'mrs' : format.value }
+      revealTimer = window.setTimeout(invalidate, 60_000)
     } else {
       revealed.value = { kind, url }
       revealTimer = window.setTimeout(() => { revealed.value = undefined }, 30_000)
@@ -265,6 +310,10 @@ function subscriptionAction(kind: Subscription, action: 'reveal' | 'copy' | 'imp
             </header>
             <article v-for="sub in subscriptions" :key="sub.id" class="subscription-type">
               <header><h3>{{ sub.title }}</h3></header>
+              <div v-if="sub.id === 'sub'" class="time-switch format-select" role="group" aria-label="标准订阅格式">
+                <button v-for="(entry, key) in formats" :key="key" type="button" :aria-pressed="format === key"
+                  :disabled="busy || loading" @click="invalidate(); format = key">{{ entry.label }}</button>
+              </div>
               <div class="subscription-field">
                 <span class="mono">{{ revealed?.kind === sub.id ? revealed.url : '•••• •••• •••• ••••' }}</span>
                 <button class="icon" :disabled="busy || loading" :aria-label="(revealed?.kind === sub.id ? '隐藏' : '显示') + sub.title + '链接'"
@@ -278,6 +327,9 @@ function subscriptionAction(kind: Subscription, action: 'reveal' | 'copy' | 'imp
                 </button>
                 <button class="btn" :disabled="busy || loading" @click="subscriptionAction(sub.id, 'import')">
                   <Download :size="15" />{{ sub.importLabel }}
+                </button>
+                <button class="btn" :disabled="busy || loading" @click="subscriptionAction(sub.id, 'qr')">
+                  <QrCode :size="15" />二维码
                 </button>
               </div>
               <button class="link rotate-link" :disabled="busy || loading" @click="rotate(sub.id)">
@@ -306,7 +358,7 @@ function subscriptionAction(kind: Subscription, action: 'reveal' | 'copy' | 'imp
                   <span class="flag" :title="line.region">{{ flag(line.region, '') }}</span>
                   <b>{{ line.name.replace(/^\p{Regional_Indicator}{2}\s*/u, '') }}</b>
                   <span class="pill" :class="line.protocol === 'vless' ? 'violet' : 'blue'">
-                    {{ line.protocol === 'vless' ? 'VLESS' : 'HY2' }}
+                    {{ line.protocol === 'vless' ? 'VLESS' : line.protocol === 'hysteria2' ? 'HY2' : 'AnyTLS' }}
                   </span>
                   <span class="pill neutral">{{ line.rate_multiplier }}×</span>
                   <small>{{ availability(line) }}</small>
@@ -363,5 +415,10 @@ function subscriptionAction(kind: Subscription, action: 'reveal' | 'copy' | 'imp
         </div>
       </template>
     </LoadState>
+    <QrCodeModal v-if="qrModal" :targets="qrModal.targets" :initial="qrModal.initial" @copy="copyQrTarget" @close="invalidate" />
   </main>
 </template>
+
+<style scoped>
+.format-select { width: fit-content; max-width: 100%; flex-wrap: wrap; margin: 0 0 10px; }
+</style>

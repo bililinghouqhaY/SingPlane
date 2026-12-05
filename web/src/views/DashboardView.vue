@@ -28,9 +28,14 @@ const nodes = computed(() => [...(data.value?.hot_nodes ?? [])].sort((a, b) =>
 const cards = computed(() => {
   const s = data.value?.summary
   if (!s) return []
+  const tcp = s.online_nodes > 0 ? s.total_tcp_conns : null
+  const udp = s.online_nodes > 0 ? s.total_udp_conns : null
   return [
     { label: '在线节点', value: s.online_nodes, note: '共 ' + s.total_nodes + ' 个节点', icon: Server, tone: 'violet' },
     { label: '活跃用户', value: s.active_users, note: '区间用量用户 ' + s.period_active_users + ' 人', icon: UsersRound, tone: 'blue' },
+    { label: '实时连接', value: tcp != null && udp != null ? tcp + udp : '-',
+      note: 'TCP ' + (tcp ?? '-') + ' · UDP ' + (udp ?? '-'),
+      title: '在线节点宿主机 TCP ESTABLISHED / UDP 活跃套接字数合计', icon: Workflow, tone: 'blue' },
     { label: '区间流量', value: size(s.period_total_bytes), note: '↑ ' + size(s.period_up_bytes) + ' · ↓ ' + size(s.period_down_bytes), icon: ArrowDownUp, tone: 'mint' },
     { label: range.value === '24h' ? '峰值小时流量' : range.value === '7d' ? '峰值 6 小时流量' : '峰值日流量',
       value: size(s.peak_bucket_bytes), note: s.peak_bucket_bytes ? bucketLabel(s.peak_bucket_ts, range.value) : '暂无流量峰值', icon: Activity, tone: 'violet' },
@@ -62,7 +67,7 @@ async function openDetail(kind: DetailKind, id: number, name: string) {
     <LoadState :loading="loading && !data" :error="error" @retry="load">
       <template v-if="data">
         <div class="analytics-kpis">
-          <section v-for="c in cards" :key="c.label" class="glass kpi">
+          <section v-for="c in cards" :key="c.label" :title="c.title" class="glass kpi">
             <div><span class="tile" :class="c.tone"><component :is="c.icon" :size="17" /></span>{{ c.label }}</div>
             <strong>{{ c.value }}</strong><small>{{ c.note }}</small>
           </section>

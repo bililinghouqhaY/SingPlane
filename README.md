@@ -7,7 +7,7 @@
 用一份分流策略维护多种会员订阅，用一个 Go 服务管理节点、用量与可用性。
 
 <p>
-  <a href="CHANGELOG.md"><img alt="Release v1.0.0" src="https://img.shields.io/badge/release-v1.0.0-1F6FEB?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="Release v1.1.0" src="https://img.shields.io/badge/release-v1.1.0-1F6FEB?style=flat-square"></a>
   <img alt="Go 1.26" src="https://img.shields.io/badge/Go-1.26-077D9B?style=flat-square">
   <img alt="Rust musl" src="https://img.shields.io/badge/Rust-musl-925233?style=flat-square">
   <img alt="Vue 3" src="https://img.shields.io/badge/Vue-3-167858?style=flat-square">
@@ -28,9 +28,9 @@
 
 | 部署与接入 | 订阅与运维 |
 | --- | --- |
-| **单文件控制面** · `singplane-server` 将 HTTP API、任务调度器和 Vue 3 Liquid Glass 界面编入同一 Go 二进制，SQLite 启用 WAL 模式，支持 `linux/amd64` 与 `linux/arm64`。 | **MRS 聚合订阅** · 全局基线统一分流规则，用 `inherit` 保存个人差异，或用 `custom` 维护完整模板。Studio 支持实时脱敏预览、按区块复制用户配置，两种订阅令牌可独立轮换。 |
-| **轻量节点 Agent** · `singplane-agent` 是静态 musl Rust 程序（发布体积约 2.5–3 MB），默认每 60 秒通过 HTTPS 主动同步，节点无需开放管理入站端口，本地 gRPC 采集 `sing-box` 流量并支持内核 OTA。 | **Passkey 双门户** · 成员在 `/` 查看订阅、额度和 DeepSeek 状态页风格的近 60 小时／30 天可用性条；管理员在 `/admin` 分析成员与线路用量、拖拽排序节点、查看可靠性状态页。 |
-| **私有面板（Stealth Panel）** · 私有入口承载双门户；公开的 `sub.example.com` 仅放行订阅、Agent 同步及配套安装、下载和健康检查，访问管理页面或管理 API 一律返回 `404`。 | **快照与加密备份** · 支持手动、定时和恢复前快照，可导出 `.json.gz` 或以 `scrypt + AES-256-GCM` 封装的 `.enc.json`。恢复在事务内生效，保留本机已注册的 Passkey。 |
+| **单文件控制面与原生中转** · `singplane-server` 将 HTTP API、调度器和 Vue 3 Liquid Glass 界面编入同一 Go 二进制，SQLite 启用 WAL，支持 VLESS/REALITY、Hysteria2、**AnyTLS** 与 **sing-box 原生托管 TCP/UDP 中转转发**（`linux/amd64` & `arm64`）。 | **MRS 与多格式订阅** · MRS 支持全局基线 + `inherit` 统一排序/可见性/按用户集合开关 + `custom` 独立模板；普通订阅支持 Mihomo YAML、`?format=singbox`、`?format=uri`、`?format=base64` 与浏览器本地二维码，双令牌严格隔离。 |
+| **轻量 Agent 与双域 OTA** · `singplane-agent` 是静态 musl Rust 程序（约 2.5–3 MB），主动 HTTPS 同步且节点零入站管理口；支持本机 gRPC 计流、**TCP/UDP 活跃连接遥测**、**流媒体/AI 解锁探测矩阵**，以及独立签名域的内核 / Agent 自升级 OTA。 | **节点拓扑工作台与双门户** · 成员在 `/` 查看多格式订阅、额度与 60 小时／30 天可用性条；管理员在 `/admin` 使用**双画布交互式节点拓扑工作台（Node Workbench）**、四步端点向导、流量多维分析与可靠性状态页。 |
+| **私有面板与主动防御** · 公开的 `sub.example.com` 仅放行订阅、同步与下载，访问后台路径一律 `404`；管理台内置**主动防御中心**（疑似共享账号识别、IP/成员封禁、中文 Telegram 告警）与**订阅访问审计（`sub-audit`）**。 | **快照与加密备份** · 支持手动、定时和恢复前快照，可导出 `.json.gz` 或以 `scrypt + AES-256-GCM` 封装的 `.enc.json`。恢复在事务内生效，保留本机已注册的 Passkey。 |
 
 ## 请求如何流动
 
@@ -59,7 +59,7 @@ SingPlane 提供三种标准部署路径，详见完整 [部署与运维手册](
 
 ### 方式 A：Docker Compose + Caddy（推荐）
 
-检出发行标签（如 `v1.0.0`），准备环境与 Caddy 隐身隔离配置后一键启动：
+检出发行标签（如 `v1.1.0`），准备环境与 Caddy 隐身隔离配置后一键启动：
 
 ```sh
 cp .env.example .env
@@ -99,7 +99,7 @@ curl -s -o /dev/null -w '%{http_code}\n' https://sub.example.com/admin  # 应返
 控制面需要 Go 1.26.x 与 Node.js 22.12+；构建 Rust Agent 另需 Rust stable、musl 工具链与 `protoc`。一键打包全部双架构发行产物：
 
 ```sh
-# 生成 dist/release-v1.0.0/ 及 SHA256SUMS（可加 --skip-agent 仅构建控制面）
+# 生成 dist/release-v1.1.0/ 及 SHA256SUMS（可加 --skip-agent 仅构建控制面）
 bash scripts/build-release.sh
 ```
 
@@ -109,7 +109,7 @@ bash scripts/build-release.sh
 mkdir -p -m 700 dist/local-data
 SINGPLANE_DB_PATH="$PWD/dist/local-data/singplane.db" \
 SINGPLANE_RP_ID=localhost SINGPLANE_RP_ORIGINS=http://localhost:3002 \
-./dist/release-v1.0.0/singplane-server-linux-amd64
+./dist/release-v1.1.0/singplane-server-linux-amd64
 ```
 
 ### 初始化管理台并接入首个节点
@@ -120,7 +120,7 @@ SINGPLANE_RP_ID=localhost SINGPLANE_RP_ORIGINS=http://localhost:3002 \
 
 ## 发行产物与校验
 
-每个正式标签（如 `v1.0.0`）通过自动化流水线产出静态双架构文件并附带 `SHA256SUMS`，版本规范见 [发行流程](docs/RELEASE_PROCESS.md) 与 [更新日志](CHANGELOG.md)：
+每个正式标签（如 `v1.1.0`）通过自动化流水线产出静态双架构文件并附带 `SHA256SUMS`，版本规范见 [发行流程](docs/RELEASE_PROCESS.md) 与 [更新日志](CHANGELOG.md)：
 
 | 产物文件 | 说明 |
 | --- | --- |
@@ -143,7 +143,8 @@ sha256sum --check --strict --ignore-missing SHA256SUMS
 - **身份与会话** · 日常登录仅使用 WebAuthn / FIDO2 Passkey；管理员与成员会话 Cookie 严格隔离，写请求校验 `Origin` / `Referer` 防御 CSRF。
 - **隐身边界** · 公开入口仅放行订阅、Agent 同步、健康检查与下载路径；访问后台路径一律 `404` 并关闭敏感路径访问日志。
 - **并发与输入防御** · MRS 保存携带预期版本号（冲突返回 HTTP `409`）；YAML 解码前限制大小、深度、节点数与别名展开预算。
-- **供应链与 OTA** · Agent 的内核 OTA 强制同源下载、禁用重定向并校验 Ed25519 签名与 SHA-256；CI 内置 [脱敏与版本一致性门禁](scripts/check-sanitization.sh)。
+- **供应链与 OTA** · 内核 OTA（`singplane-ota-v1`）与 Agent 自升级 OTA（`singplane-agent-ota-v1`）采用独立 Ed25519 签名域、同源禁用重定向下载与 SHA-256 校验；CI 内置 [脱敏与版本一致性门禁](scripts/check-sanitization.sh)。
+- **主动防御与审计** · 节点实时上报 TCP/UDP 活跃连接，服务端识别疑似共享账号（自动排除中转与内网前缀）、支持 IP/成员封禁、中文 Telegram 告警与订阅访问审计。
 - **漏洞反馈** · 安全策略与私密披露流程见 [SECURITY.md](SECURITY.md)。
 
 ## 仓库与文档

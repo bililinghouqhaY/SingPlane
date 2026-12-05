@@ -7,12 +7,14 @@ import {
 import LoadState from '../components/LoadState.vue'
 import PageHead from '../components/PageHead.vue'
 import StatusUptimeBar from '../components/StatusUptimeBar.vue'
-import { endpointName } from '../lib/analytics'
+import UnlockMatrixPanel from '../components/UnlockMatrixPanel.vue'
+import { endpointName, protocolName } from '../lib/analytics'
 import { api, errorText } from '../lib/api'
 import { date, flag } from '../lib/display'
 import type { AdminStatusResponse } from '../types'
 
 const data = shallowRef<AdminStatusResponse>()
+const probePanel = ref<InstanceType<typeof UnlockMatrixPanel> | null>(null)
 const loading = ref(false)
 const error = ref('')
 const dimension = ref<'endpoints' | 'nodes'>('endpoints')
@@ -61,6 +63,7 @@ async function refresh() {
   error.value = ''
   try {
     data.value = await api<AdminStatusResponse>('admin/status')
+    void probePanel.value?.refresh()
   } catch (e) {
     error.value = errorText(e)
   } finally {
@@ -122,12 +125,13 @@ onBeforeUnmount(() => window.clearInterval(timer))
                 <span class="flag" :title="item.region">{{ flag(item.region, 'code' in item ? item.code : '') }}</span>
                 <b>{{ endpointName(item.name) }}</b>
                 <template v-if="'protocol' in item">
-                  <span class="pill" :class="item.protocol === 'vless' ? 'violet' : 'blue'">{{ item.protocol === 'vless' ? 'VLESS' : 'HY2' }}</span>
+                  <span class="pill" :class="item.protocol === 'anytls' ? 'mint' : item.protocol === 'vless' ? 'violet' : 'blue'">{{ protocolName(item.protocol) }}</span>
                   <span class="pill neutral">{{ item.is_relay ? '中转 · ' + item.relay_node_code + ' → ' : '直连 · ' }}{{ item.physical_node_code }}</span>
                   <span class="pill neutral">{{ item.rate_multiplier }}×</span>
                 </template>
                 <template v-else>
                   <code class="pill neutral mono">{{ item.code }}</code>
+                  <span class="pill blue mono" title="节点宿主机 TCP ESTABLISHED / UDP 活跃套接字数">TCP {{ item.online ? (item.last_tcp_conns ?? '-') : '-' }} · UDP {{ item.online ? (item.last_udp_conns ?? '-') : '-' }}</span>
                   <span class="seen" :title="date(item.last_seen_at, true)">
                     <Clock3 :size="13" aria-hidden="true" />{{ item.last_seen_at ? '心跳 ' : '' }}{{ heartbeat(item.last_seen_at, data.generated_at) }}
                   </span>
@@ -143,6 +147,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
           <span v-for="[status, label] in legend" :key="status"><i :class="status" />{{ label }}</span>
         </footer>
       </section>
+      <UnlockMatrixPanel ref="probePanel" />
     </template>
   </div>
 </template>

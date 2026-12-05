@@ -265,6 +265,145 @@ async fn individual_revocation_activates_reduced_config_during_stats_outage() ->
 }
 
 #[tokio::test]
+async fn withdrawal_reloads_reduced_credentials_and_reports_unavailable_access_log() -> Result<()> {
+    let mut f = Fixture::new("0".repeat(64), "{}").await?;
+    let active_path = f.dir.path().join("config-at-reload");
+    f.config.reload_command = Some(serde_json::from_value(json!([
+        "cp",
+        f.config.singbox_config_path,
+        active_path
+    ]))?);
+    f.config.ota_public_key = None;
+    let mut reduced = active_desired();
+    reduced["security_policy"] = json!({"track_active_ips":true});
+    f.requests.lock().unwrap().desired = Some(reduced);
+    fs::write(
+        &f.config.singbox_config_path,
+        br#"{"inbounds":[{"users":[{"name":"revoked"}]}]}"#,
+    )?;
+    fs::create_dir(crate::singbox::default_access_log_path(&f.config))?;
+    let mut store = Store::open(f.dir.path())?;
+    let mut core = Core::new(&f.config.singbox_bin).await;
+    cycle(&f.config, &f.panel, &mut store, &mut core).await?;
+    let active: Value = serde_json::from_slice(&fs::read(active_path)?)?;
+    assert_eq!(
+        active["inbounds"][0]["users"],
+        json!([{"name":"alice#direct","uuid":"test-credential","flow":""}])
+    );
+    assert!(active["log"].get("output").is_none());
+    assert!(crate::singbox::installed_log_path(&f.config).is_none());
+    let r = f.requests.lock().unwrap();
+    let ack = r.reports.last().unwrap();
+    assert_eq!(ack["current_config_hash"], "stable-panel-hash");
+    assert!(ack["last_error"]
+        .as_str()
+        .unwrap()
+        .contains("degraded telemetry"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn withdrawal_retries_stderr_if_service_cannot_open_prepared_log() -> Result<()> {
+    let mut f = Fixture::new(
+        "0".repeat(64),
+        r#"{"inbounds":[{"users":[{"name":"revoked"}]}]}"#,
+    )
+    .await?;
+    let active_path = f.dir.path().join("config-at-reload");
+    // Restoring this previous config would also fail to restart the service.
+    fs::write(
+        &f.config.singbox_config_path,
+        serde_json::to_vec(&json!({
+            "log":{"output":crate::singbox::default_access_log_path(&f.config)},
+            "inbounds":[{"users":[{"name":"revoked"}]}]
+        }))?,
+    )?;
+    f.config.reload_command = Some(serde_json::from_value(json!([
+        "sh",
+        "-ec",
+        r#"if grep -q '"output":' "$1"; then echo 'cannot open access.log' >&2; exit 1; fi; cp "$1" "$2""#,
+        "reload",
+        f.config.singbox_config_path,
+        active_path
+    ]))?);
+    let mut reduced = active_desired();
+    reduced["security_policy"] = json!({"track_active_ips":true});
+    let mut store = Store::open(f.dir.path())?;
+    let start = crate::singbox::apply(
+        &f.config,
+        &mut store,
+        &serde_json::from_value(reduced)?,
+        "reduced",
+    )
+    .await?;
+    assert!(start.path.is_none());
+    assert!(crate::singbox::installed_matches(
+        &f.config,
+        &store.text("current_config_sha256")?
+    ));
+    assert!(store.text("config-activation.json")?.is_empty());
+    let installed: Value = serde_json::from_slice(&fs::read(active_path)?)?;
+    assert!(installed["log"].get("output").is_none());
+    assert_eq!(installed["inbounds"][0]["users"][0]["name"], "alice#direct");
+    assert!(store
+        .text("activity_warning")?
+        .contains("cannot open access.log"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cycle_follows_installed_log_and_switches_at_activation() -> Result<()> {
+    let mut f = Fixture::new("0".repeat(64), "{}").await?;
+    f.config.state_dir = f.dir.path().join("state");
+    let mut store = Store::open(&f.config.state_dir)?;
+    let old = f
+        .config
+        .singbox_config_path
+        .with_file_name("singbox-access.log");
+    let new = crate::singbox::default_access_log_path(&f.config);
+    assert_ne!(old, new);
+    fs::write(
+        &f.config.singbox_config_path,
+        serde_json::to_vec(&json!({"log":{"level":"info","output":old}}))?,
+    )?;
+    let logged = |name: &str| {
+        format!("INFO inbound/vless[in]: [{name}] inbound connection from 203.0.113.1:9\n")
+    };
+    fs::write(&old, logged("old-path"))?;
+    fs::write(&new, logged("before-enable"))?;
+    store.save_activity_state(&crate::store::ActivityState {
+        path: Some(old.clone()),
+        ..Default::default()
+    })?;
+    f.config.singbox_stats_addr = mock_stats().await?;
+    f.config.ota_public_key = None;
+    f.config.reload_command = Some(serde_json::from_value(json!([
+        "sh",
+        "-ec",
+        r#"echo "$2" >> "$1""#,
+        "reload",
+        new,
+        logged("after-reload").trim_end()
+    ]))?);
+    let mut desired = active_desired();
+    desired["security_policy"] = json!({"track_active_ips":true});
+    f.requests.lock().unwrap().desired = Some(desired);
+    let mut core = Core::new(&f.config.singbox_bin).await;
+    cycle(&f.config, &f.panel, &mut store, &mut core).await?;
+    let r = f.requests.lock().unwrap();
+    let users: Vec<_> = r
+        .reports
+        .iter()
+        .filter_map(|r| r["active_clients"].as_array())
+        .flatten()
+        .map(|obs| obs["uid"].as_str().unwrap())
+        .collect();
+    assert_eq!(users, ["old-path", "after-reload"]);
+    assert_eq!(store.activity_state()?.path, Some(new));
+    Ok(())
+}
+
+#[tokio::test]
 async fn full_withdrawal_survives_base_failure_and_stats_outage() -> Result<()> {
     let mut f = Fixture::new("0".repeat(64), "{}").await?;
     let base = f.dir.path().join("base.json");
@@ -347,11 +486,71 @@ esac
 #[derive(Default)]
 struct Requests {
     reports: Vec<Value>,
+    reject_socket_stats: bool,
+    rejected_stats: Vec<Value>,
     downloads: usize,
     desired: Option<Value>,
     reject_lookup: bool,
     lookup_ack: Option<bool>,
     reject_traffic: bool,
+}
+
+#[tokio::test]
+async fn strict_panel_retries_traffic_and_metrics_only_with_same_id() -> Result<()> {
+    let f = Fixture::new("0".repeat(64), "{}").await?;
+    f.requests.lock().unwrap().reject_socket_stats = true;
+    let traffic = [crate::storage::Traffic {
+        uid: "alice".into(),
+        tag_suffix: "direct".into(),
+        up: 12,
+        down: 3,
+    }];
+    let probe = [serde_json::from_value(
+        json!({"service":"test","status":"ok","region":"US","latency_ms":1,"detail":"","checked_at":5}),
+    )?];
+    let observation = [serde_json::from_value(
+        json!({"uid":"alice","tag_suffix":"direct","ip_prefix":"203.0.113.0/24","ip_masked":"203.0.113.*","ip_hash":"test","conn_count":1,"seen_at":5}),
+    )?];
+    f.panel
+        .sync(
+            &f.config,
+            ("traffic", &traffic),
+            Some("legacy"),
+            "hash",
+            "",
+            "",
+            &probe,
+            &observation,
+            (Some(0), Some(3)),
+        )
+        .await?;
+    f.panel
+        .sync(
+            &f.config,
+            ("metrics", &[]),
+            None,
+            "hash",
+            "",
+            "",
+            &[],
+            &[],
+            (Some(0), Some(3)),
+        )
+        .await?;
+    let r = f.requests.lock().unwrap();
+    assert_eq!((r.rejected_stats.len(), r.reports.len()), (2, 2));
+    for (first, retry) in r.rejected_stats.iter().zip(&r.reports) {
+        let mut expected = first.clone();
+        let stats = expected["sys_stats"].as_object_mut().unwrap();
+        assert_eq!(stats.remove("tcp_conns"), Some(json!(0)));
+        assert_eq!(stats.remove("udp_conns"), Some(json!(3)));
+        for field in ["lookup_report_id", "probe_results", "active_clients"] {
+            let stripped = expected.as_object_mut().unwrap().remove(field);
+            assert_eq!(stripped.is_some(), first["report_id"] == "traffic");
+        }
+        assert_eq!(retry, &expected);
+    }
+    Ok(())
 }
 
 fn signing_key() -> SigningKey {
@@ -499,6 +698,15 @@ impl Fixture {
                                     let report: Value = serde_json::from_slice(&body).unwrap();
                                     let mut captured = capture.lock().unwrap();
                                     let mut response = offer;
+                                    if captured.reject_socket_stats
+                                        && report["sys_stats"].get("tcp_conns").is_some()
+                                    {
+                                        captured.rejected_stats.push(report);
+                                        return Ok(Response::builder()
+                                            .status(400)
+                                            .body(Full::new(Bytes::new()))
+                                            .unwrap());
+                                    }
                                     if captured.reject_traffic
                                         && !report["traffic"].as_array().unwrap().is_empty()
                                     {
@@ -847,7 +1055,17 @@ async fn oversized_sync_is_rejected_before_json_decode() -> Result<()> {
         f.config.panel_url = oversized_panel(4 * 1024 * 1024, chunked).await?;
         let panel = Panel::new(&f.config)?;
         let error = panel
-            .sync(&f.config, ("test", &[]), None, "", "", "")
+            .sync(
+                &f.config,
+                ("test", &[]),
+                None,
+                "",
+                "",
+                "",
+                &[],
+                &[],
+                (None, None),
+            )
             .await
             .err()
             .unwrap();

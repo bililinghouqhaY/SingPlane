@@ -54,7 +54,7 @@ function apply() {
       <fieldset class="sections"><legend>复制区块</legend>
         <label v-for="section in copySections" :key="section.id" class="check-row">
           <input v-model="selected" type="checkbox" :value="section.id" />{{ section.label }}
-          <span class="count">{{ override ? section.keys.reduce((n, key) => n + override![key].length, 0) : '—' }}</span>
+          <span class="count">{{ override ? section.keys.reduce((n, key) => n + (override![key]?.length ?? 0), 0) : '—' }}</span>
         </label>
       </fieldset>
       <fieldset><legend>复制方式</legend>

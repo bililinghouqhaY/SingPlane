@@ -142,12 +142,21 @@ func TestBackupLegacyNodeSortOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	delete(legacy.Nodes[0], "sort_order")
+	delete(legacy.Settings, "panel_group_hidden")
+	legacy.Nodes[0]["last_tcp_conns"] = json.Number("9223372036854775807")
+	legacy.Nodes[0]["last_udp_conns"] = json.Number("-1")
+	legacy.Settings["_sub_audit_key"] = "source-audit-key"
+	backupExec(t, d, "UPDATE system_settings SET value='destination-audit-key' WHERE key='_sub_audit_key'")
+	backupExec(t, d, "UPDATE system_settings SET value='false' WHERE key='panel_group_hidden'")
 	legacy.SHA256 = ""
 	legacy.SHA256 = fmt.Sprintf("%x", sha256.Sum256(encodeJSON(t, legacy)))
 	raw := encodeJSON(t, legacy)
 	c.call("POST", backups+"/inspect", backupInput(t, raw, ""), 200)
 	c.call("POST", backups+"/import", backupImport(t, raw, "full"), 200)
 	backupValue(t, d, "SELECT sort_order FROM nodes WHERE code='sg'", "100")
+	backupValue(t, d, "SELECT value FROM system_settings WHERE key='_sub_audit_key'", "destination-audit-key")
+	backupValue(t, d, "SELECT value FROM system_settings WHERE key='panel_group_hidden'", "true")
+	backupValue(t, d, "SELECT last_tcp_conns||':'||last_udp_conns FROM nodes WHERE code='sg'", "10000000:0")
 }
 
 func TestBackupEncryptedAndCorrupt(t *testing.T) {
@@ -200,6 +209,7 @@ func TestBackupMRSRestoreByUID(t *testing.T) {
 	}
 	backupExec(t, d, `INSERT INTO user_mrs_configs(user_id,node_prefix) VALUES(1,'one'),(2,'two');
  UPDATE system_settings SET value='saved.example' WHERE key='panel_domain';
+ UPDATE system_settings SET value='false' WHERE key='panel_group_hidden';
  UPDATE system_settings SET value='export-secret' WHERE key='tg_bot_token'`)
 	gz := c.call("POST", backups+"/export", `{"scope":"mrs"}`, 200).Body.Bytes()
 	if bytes.Contains(gunzipBackup(t, gz), []byte("export-secret")) {
@@ -207,6 +217,7 @@ func TestBackupMRSRestoreByUID(t *testing.T) {
 	}
 	backupExec(t, d, `DELETE FROM user_mrs_configs;DELETE FROM users WHERE id=2;UPDATE users SET id=27,remark='keep' WHERE id=1;
  UPDATE system_settings SET value='current-secret' WHERE key='tg_bot_token';
+ UPDATE system_settings SET value='true' WHERE key='panel_group_hidden';
  UPDATE system_settings SET value='' WHERE key='panel_domain'`)
 	c.call("POST", backups+"/import", backupImport(t, gz, "full"), 400)
 	r := jsonObject(t, c.call("POST", backups+"/import", backupImport(t, gz, ""), 200))
@@ -216,6 +227,7 @@ func TestBackupMRSRestoreByUID(t *testing.T) {
 	backupValue(t, d, "SELECT node_prefix FROM user_mrs_configs WHERE user_id=27", "one")
 	backupValue(t, d, "SELECT value FROM system_settings WHERE key='tg_bot_token'", "current-secret")
 	backupValue(t, d, "SELECT value FROM system_settings WHERE key='panel_domain'", "saved.example")
+	backupValue(t, d, "SELECT value FROM system_settings WHERE key='panel_group_hidden'", "false")
 	backupValue(t, d, "SELECT remark FROM users WHERE id=27", "keep")
 }
 

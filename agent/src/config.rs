@@ -24,6 +24,12 @@ pub struct Config {
     pub stop_command: Option<CommandSpec>,
     #[serde(default)]
     pub reload_mode: ReloadMode,
+    #[serde(default = "default_true")]
+    pub probe_enabled: bool,
+    #[serde(default = "default_probe_interval")]
+    pub probe_interval_secs: u64,
+    #[serde(default = "default_probe_timeout")]
+    pub probe_timeout_secs: u64,
 }
 
 #[derive(Deserialize)]
@@ -55,6 +61,15 @@ fn stats() -> String {
 }
 fn state_dir() -> PathBuf {
     "/var/lib/singplane-agent".into()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_probe_interval() -> u64 {
+    21600
+}
+fn default_probe_timeout() -> u64 {
+    6
 }
 
 fn panel_url<'de, D: Deserializer<'de>>(d: D) -> Result<Url, D::Error> {

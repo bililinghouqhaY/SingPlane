@@ -1,4 +1,12 @@
-use crate::{config::Config, ota::CoreUpdate, singbox::Desired, storage::Traffic};
+use crate::{
+    activity::ActiveClientObservation,
+    agent_ota::AgentUpdate,
+    config::Config,
+    ota::CoreUpdate,
+    probe::{ProbeConfig, ProbeResult},
+    singbox::Desired,
+    storage::Traffic,
+};
 use anyhow::{ensure, Context, Result};
 use reqwest::{redirect::Policy, Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -26,6 +34,10 @@ struct Request<'a> {
     last_error: &'a str,
     sys_stats: SysStats<'a>,
     traffic: &'a [Traffic],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    probe_results: &'a [ProbeResult],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    active_clients: &'a [ActiveClientObservation],
 }
 
 #[derive(Serialize)]
@@ -34,6 +46,10 @@ struct SysStats<'a> {
     core_alive: bool,
     core_version: &'a str,
     arch: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tcp_conns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    udp_conns: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -44,6 +60,11 @@ pub struct Response {
     pub config_hash: String,
     pub desired_state: Option<Desired>,
     pub core_update: Option<CoreUpdate>,
+    pub agent_update: Option<AgentUpdate>,
+    #[serde(default)]
+    pub probe_requested_at: i64,
+    #[serde(default)]
+    pub probe_config: Option<ProbeConfig>,
     pub report_acknowledged: Option<bool>,
 }
 
@@ -69,6 +90,41 @@ fn rss_kib() -> u64 {
 #[cfg(not(target_os = "linux"))]
 fn rss_kib() -> u64 {
     0
+}
+
+#[cfg(target_os = "linux")]
+fn count_proc_net(path: &std::path::Path, tcp: bool) -> Option<u64> {
+    use std::io::BufRead;
+    let mut reader = BufReader::new(fs::File::open(path).ok()?);
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    let mut count = 0;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return Some(count);
+        }
+        let state = line.split_whitespace().nth(3);
+        if state == Some("01") || (!tcp && state == Some("07")) {
+            count += 1;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn tcp_udp_conns() -> (Option<u64>, Option<u64>) {
+    let total = |v4: &str, v6: &str, tcp| {
+        Some(count_proc_net(v4.as_ref(), tcp)? + count_proc_net(v6.as_ref(), tcp)?)
+    };
+    (
+        total("/proc/net/tcp", "/proc/net/tcp6", true),
+        total("/proc/net/udp", "/proc/net/udp6", false),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn tcp_udp_conns() -> (Option<u64>, Option<u64>) {
+    (None, None)
 }
 
 async fn core_alive(addr: &str) -> bool {
@@ -112,6 +168,7 @@ impl Panel {
     pub fn new(config: &Config) -> Result<Self> {
         let _ = rustls_provider_rustcrypto_pq::provider().install_default();
         let client = Client::builder()
+            .user_agent(env!("CARGO_PKG_NAME"))
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
@@ -124,6 +181,7 @@ impl Panel {
         Ok(Self { client, url })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn sync(
         &self,
         config: &Config,
@@ -132,12 +190,17 @@ impl Panel {
         hash: &str,
         error: &str,
         core_version: &str,
+        probe_results: &[ProbeResult],
+        active_clients: &[ActiveClientObservation],
+        (tcp_conns, udp_conns): (Option<u64>, Option<u64>),
     ) -> Result<Response> {
         let sys_stats = SysStats {
             mem_rss_kb: rss_kib(),
             core_alive: core_alive(&config.singbox_stats_addr).await,
             core_version,
             arch: release_arch(),
+            tcp_conns,
+            udp_conns,
         };
         let mut request = Request {
             report_id: batch.0,
@@ -147,6 +210,8 @@ impl Panel {
             last_error: error,
             sys_stats,
             traffic: batch.1,
+            probe_results,
+            active_clients,
         };
         let send = |body: &Request<'_>| {
             self.client
@@ -158,11 +223,21 @@ impl Panel {
         let mut response = send(&request).await.context("send panel sync")?;
         // Older panels reject unknown JSON fields. Keep synchronizing with the same
         // immutable report ID and retain the ambiguous legacy report until upgrade.
-        if lookup_report_id.is_some() && response.status() == StatusCode::BAD_REQUEST {
+        if (lookup_report_id.is_some()
+            || !probe_results.is_empty()
+            || !active_clients.is_empty()
+            || tcp_conns.is_some()
+            || udp_conns.is_some())
+            && response.status() == StatusCode::BAD_REQUEST
+        {
             request.lookup_report_id = None;
+            request.probe_results = &[];
+            request.active_clients = &[];
+            request.sys_stats.tcp_conns = None;
+            request.sys_stats.udp_conns = None;
             response = send(&request)
                 .await
-                .context("retry panel sync without report lookup")?;
+                .context("retry panel sync without optional fields")?;
         }
         response
             .error_for_status_ref()
@@ -198,5 +273,23 @@ impl Panel {
             .context("decode panel acknowledgement")?;
         ensure!(ack.ok, "panel did not acknowledge report");
         Ok(ack)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_counts_distinguish_empty_unavailable_and_active() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("table");
+        assert_eq!(count_proc_net(&path, true), None);
+        fs::write(&path, "sl local_address rem_address st\n")?;
+        assert_eq!(count_proc_net(&path, false), Some(0));
+        fs::write(&path, "header\n0: a b 01\n1: c d 07\n2: e f 0A\n")?;
+        assert_eq!(count_proc_net(&path, true), Some(1));
+        assert_eq!(count_proc_net(&path, false), Some(2));
+        Ok(())
     }
 }

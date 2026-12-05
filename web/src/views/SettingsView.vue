@@ -10,6 +10,9 @@ import {
   Save,
   FileCode2,
   Cpu,
+  ShieldAlert,
+  ShieldCheck,
+  Radar,
 } from 'lucide-vue-next'
 import { api, errorText, upgradeAllNodes, useAction, useResource } from '../lib/api'
 import { registerPasskey } from '../lib/passkeys'
@@ -29,8 +32,26 @@ const defaults: Settings = {
   sub_domain: '',
   panel_proxy_group: 'SingPlane 面板专线',
   panel_node_filter: '(?i)panel|control|edge-1',
+  panel_group_hidden: 'true',
   sub_enable_ipv6: 'false',
   sub_enable_fakeip: 'false',
+  sub_audit_enabled: 'true',
+  sub_leak_window_minutes: '60',
+  sub_leak_ip_threshold: '5',
+  sub_leak_req_threshold: '30',
+  sec_block_private_egress: 'true',
+  sec_block_smtp_egress: 'true',
+  sec_block_bt_egress: 'true',
+  sec_track_active_ips: 'true',
+  active_ip_window_minutes: '10',
+  active_ip_limit: '4',
+  token_bruteforce_window_minutes: '10',
+  token_bruteforce_threshold: '25',
+  auto_ban_minutes: '30',
+  hourly_traffic_spike_gb: '30',
+  probe_enabled: 'true',
+  probe_interval_minutes: '360',
+  probe_timeout_secs: '6',
   clash_template_yaml: '',
 }
 const form = ref<Settings>({ ...defaults }),
@@ -90,13 +111,55 @@ const changes = computed(() =>
   Object.fromEntries(Object.entries(form.value).filter(([k, v]) =>
     initial.value[k] !== v && (k !== 'tg_bot_token' || !!v.trim()))),
 )
+const auditFields = [
+  { key: 'sub_leak_window_minutes', label: '检测窗口（分钟）', min: 5, max: 1440 },
+  { key: 'sub_leak_ip_threshold', label: '独立网段阈值', min: 2, max: 100 },
+  { key: 'sub_leak_req_threshold', label: '拉取次数阈值', min: 5, max: 1000 },
+]
+const probePresets = [
+  { label: '30 分钟', value: '30' },
+  { label: '1 小时', value: '60' },
+  { label: '6 小时', value: '360' },
+  { label: '12 小时', value: '720' },
+  { label: '24 小时', value: '1440' },
+]
+const defenseSwitches = [
+  { key: 'sec_block_private_egress', label: '阻断代理访问内网与云元数据', hint: '防止 SSRF 与机房内网扫描，自动放行 DE2 隐身面板。' },
+  { key: 'sec_block_smtp_egress', label: '阻断 SMTP 邮件端口出站', hint: '拦截 25、465、587 和 2525 端口，减少垃圾邮件滥用导致的节点封禁。' },
+  { key: 'sec_block_bt_egress', label: '阻断 BitTorrent / P2P 协议出站', hint: '降低节点收到 DMCA 版权投诉的风险。' },
+  { key: 'sec_track_active_ips', label: '观测节点活跃源 IP 与并发设备', hint: '按活跃网段识别可能直接共享 UUID 或密码的成员。' },
+]
+const defenseFields = [
+  { key: 'active_ip_window_minutes', label: '并发设备检测窗口（分钟）', min: 1, max: 120 },
+  { key: 'active_ip_limit', label: '单用户活跃网段上限', min: 2, max: 50 },
+  { key: 'token_bruteforce_window_minutes', label: 'Token 穷举检测窗口（分钟）', min: 1, max: 120 },
+  { key: 'token_bruteforce_threshold', label: '穷举触发自动封禁阈值（次）', min: 3, max: 200 },
+  { key: 'auto_ban_minutes', label: '自动封禁基础时长（分钟）', min: 5, max: 1440, hint: '重复触发时自动延长' },
+  { key: 'hourly_traffic_spike_gb', label: '单用户小时流量突增告警（GB）', min: 0, max: 10000, hint: '设为 0 关闭告警' },
+]
 const templateError = computed(() => 'clash_template_yaml' in changes.value
   ? templateProviderError(form.value.clash_template_yaml) : '')
 const releaseError = computed(() => !!ota.value.singbox_release_base && !isHttpsProviderUrl(ota.value.singbox_release_base))
+const intSettingKeys = new Set([
+  ...defenseFields.map(field => field.key),
+  'sub_leak_window_minutes',
+  'sub_leak_ip_threshold',
+  'sub_leak_req_threshold',
+  'probe_interval_minutes',
+  'probe_timeout_secs',
+])
 function save() {
   if (templateError.value) return
   run(async () => {
-    await api('admin/settings', 'PUT', changes.value)
+    const payload = Object.fromEntries(
+      Object.entries(changes.value).map(([k, v]) => {
+        if (intSettingKeys.has(k) && v !== '' && Number.isFinite(Number(v))) {
+          return [k, String(Math.trunc(Number(v)))]
+        }
+        return [k, v]
+      }),
+    )
+    await api('admin/settings', 'PUT', payload)
     await load(false)
   }, '系统设置已保存')
 }
@@ -201,6 +264,63 @@ function remove(k: Passkey) {
     <form @submit.prevent="save">
       <section class="glass panel settings-panel">
         <header class="card-head">
+          <div class="card-title"><ShieldCheck :size="19" /><h2>节点出站防护与主动风控</h2></div>
+        </header>
+        <div class="form-grid defense-switches">
+          <label v-for="option in defenseSwitches" :key="option.key" class="check-row">
+            <input v-model="form[option.key]" type="checkbox" true-value="true" false-value="false" />
+            <span>{{ option.label }}<small>{{ option.hint }}</small></span>
+          </label>
+        </div>
+        <div class="form-grid">
+          <label v-for="field in defenseFields" :key="field.key">{{ field.label }}
+            <input type="number" required step="1" :min="field.min" :max="field.max" :value="form[field.key]"
+              @input="form[field.key] = ($event.target as HTMLInputElement).value" />
+            <small>{{ field.min }}–{{ field.max }}<template v-if="field.hint"> · {{ field.hint }}</template></small>
+          </label>
+        </div>
+      </section>
+      <section class="glass panel settings-panel">
+        <header class="card-head"><div class="card-title"><Radar :size="19" /><h2>AI 与流媒体解锁巡检</h2></div></header>
+        <label class="check-row"><input type="checkbox" v-model="form.probe_enabled" true-value="true" false-value="false" />启用全网定时出站解锁巡检</label>
+        <p class="muted">保存后随下次节点心跳（60 秒内）动态下发至全部节点生效，默认每 6 小时（360 分钟）巡检一次。</p>
+        <div class="form-grid">
+          <label>巡检间隔（分钟）
+            <input type="number" required step="1" min="5" max="1440" :value="form.probe_interval_minutes"
+              @input="form.probe_interval_minutes = ($event.target as HTMLInputElement).value" />
+            <small>5–1440 分钟（最长 24 小时）</small>
+          </label>
+          <label>单目标超时（秒）
+            <input type="number" required step="1" min="2" max="15" :value="form.probe_timeout_secs"
+              @input="form.probe_timeout_secs = ($event.target as HTMLInputElement).value" />
+            <small>2–15 秒</small>
+          </label>
+        </div>
+        <div class="checks" style="margin-top: 8px; gap: 8px; flex-wrap: wrap;">
+          <button
+            v-for="p in probePresets"
+            :key="p.value"
+            type="button"
+            class="btn mini"
+            :class="{ primary: form.probe_interval_minutes === p.value }"
+            @click="form.probe_interval_minutes = p.value"
+          >{{ p.label }}</button>
+        </div>
+      </section>
+      <section class="glass panel settings-panel">
+        <header class="card-head"><div class="card-title"><ShieldAlert :size="19" /><h2>订阅审计与防泄露</h2></div></header>
+        <label class="check-row"><input type="checkbox" v-model="form.sub_audit_enabled" true-value="true" false-value="false" />记录订阅访问并检测异常</label>
+        <p class="muted">同一成员在检测窗口内达到任一阈值时，系统会标记此次拉取。访问记录保留 30 天。</p>
+        <div class="form-grid">
+          <label v-for="field in auditFields" :key="field.key">{{ field.label }}
+            <input type="number" required step="1" :min="field.min" :max="field.max" :value="form[field.key]"
+              @input="form[field.key] = ($event.target as HTMLInputElement).value" />
+            <small>{{ field.min }}–{{ field.max }}</small>
+          </label>
+        </div>
+      </section>
+      <section class="glass panel settings-panel">
+        <header class="card-head">
           <div class="card-title"><Layers :size="19" /><h2>隐身面板与订阅域名</h2></div>
         </header>
         <div class="form-grid">
@@ -209,6 +329,10 @@ function remove(k: Passkey) {
           <label>面板专线分组名<input v-model.trim="form.panel_proxy_group" placeholder="SingPlane 面板专线" /></label>
           <label>面板专线节点正则<input v-model="form.panel_node_filter" class="mono" spellcheck="false" placeholder="(?i)panel|control|edge-1" /></label>
         </div>
+        <label class="check-row" style="margin-top: 8px;">
+          <input type="checkbox" v-model="form.panel_group_hidden" true-value="true" false-value="false" />
+          在客户端面板隐藏面板专线策略组（<code>hidden: true</code>，关闭后将在客户端可见）
+        </label>
         <p>标准节点订阅 <code>https://{{ form.sub_domain || '{sub_domain}' }}/sub/{token}</code><br>
           MRS 聚合订阅 <code>https://{{ form.sub_domain || '{sub_domain}' }}/mrs/{token}</code></p>
         <a class="link" href="#mrs">管理 MRS 配置</a>
@@ -309,3 +433,10 @@ function remove(k: Passkey) {
     </form></LoadState
   >
 </template>
+
+<style scoped>
+.defense-switches { margin-bottom: 16px; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+.defense-switches label { align-items: flex-start; }
+.defense-switches input { flex: 0 0 auto; margin-top: 3px; }
+.defense-switches small { display: block; margin-top: 4px; color: var(--muted); font-weight: normal; }
+</style>

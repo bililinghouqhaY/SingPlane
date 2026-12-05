@@ -1,11 +1,11 @@
 services:
   singplane:
-    image: singplane/singplane:${SINGPLANE_VERSION:-1.0.0}
+    image: singplane/singplane:${SINGPLANE_VERSION:-1.1.0}
     pull_policy: build
     build:
       context: .
       args:
-        VERSION: ${SINGPLANE_VERSION:-1.0.0}
+        VERSION: ${SINGPLANE_VERSION:-1.1.0}
         COMMIT: ${COMMIT:-none}
         BUILD_DATE: ${BUILD_DATE:-unknown}
     environment:

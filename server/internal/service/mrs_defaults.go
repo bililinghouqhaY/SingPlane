@@ -11,7 +11,113 @@ func emptyMRS() MRSConfig {
 	}
 }
 func EmptyMRSOverride() UserMRSOverride {
-	return UserMRSOverride{ProxyProviders: []MRSProxyProvider{}, CustomProxies: []MRSCustomProxy{}, ExtraGroups: []MRSProxyGroup{}, DisabledGroups: []string{}, ExtraRules: []MRSRuleItem{}, DisabledRules: []string{}, ExtraRuleProviders: []MRSRuleProvider{}, ExtraFakeIPFilter: []string{}, ExtraNameserverPolicy: []MRSDnsPolicy{}, ExtraHosts: []MRSHostEntry{}}
+	return UserMRSOverride{
+		ProxyProviders: []MRSProxyProvider{}, DisabledProviders: []string{},
+		CustomProxies: []MRSCustomProxy{}, DisabledCustomProxies: []string{}, CustomProxyOrder: []string{},
+		ExtraGroups: []MRSProxyGroup{}, DisabledGroups: []string{}, GroupOrder: []string{},
+		ExtraRules: []MRSRuleItem{}, DisabledRules: []string{},
+		ExtraRuleProviders: []MRSRuleProvider{}, DisabledRuleProviders: []string{},
+		ExtraFakeIPFilter: []string{}, ExtraNameserverPolicy: []MRSDnsPolicy{}, ExtraHosts: []MRSHostEntry{},
+	}
+}
+
+func dedupNonEmptyStrings(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(in))
+	seen := make(map[string]bool, len(in))
+	for _, s := range in {
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+// The Studio wire schema represents empty collections as JSON arrays, including
+// fields omitted by older profiles or absent from an imported Mihomo document.
+func ensureMRSArray[T any](items *[]T) {
+	if *items == nil {
+		*items = []T{}
+	}
+}
+
+func normalizeMRSGroupMembers(groups []MRSProxyGroup) {
+	for i := range groups {
+		ensureMRSArray(&groups[i].Proxies)
+		ensureMRSArray(&groups[i].Use)
+	}
+}
+
+func normalizeMRSPolicies(policies []MRSDnsPolicy) {
+	for i := range policies {
+		ensureMRSArray(&policies[i].Servers)
+	}
+}
+
+func (c *MRSConfig) normalizeArrays() {
+	ensureMRSArray(&c.Basic.SnifferSkipDomains)
+	ensureMRSArray(&c.DNS.FakeIPFilter)
+	ensureMRSArray(&c.DNS.DefaultNameserver)
+	ensureMRSArray(&c.DNS.ProxyServerNameserver)
+	ensureMRSArray(&c.DNS.NameserverPolicy)
+	ensureMRSArray(&c.DNS.Nameserver)
+	ensureMRSArray(&c.DNS.DirectNameserver)
+	ensureMRSArray(&c.DNS.Hosts)
+	ensureMRSArray(&c.ProxyProviders)
+	ensureMRSArray(&c.CustomProxies)
+	ensureMRSArray(&c.ProxyGroups)
+	ensureMRSArray(&c.Rules)
+	ensureMRSArray(&c.RuleProviders)
+	normalizeMRSGroupMembers(c.ProxyGroups)
+	normalizeMRSPolicies(c.DNS.NameserverPolicy)
+}
+
+func (o *UserMRSOverride) Normalize() {
+	if o == nil {
+		return
+	}
+	if o.ProxyProviders == nil {
+		o.ProxyProviders = []MRSProxyProvider{}
+	}
+	o.DisabledProviders = dedupNonEmptyStrings(o.DisabledProviders)
+	if o.CustomProxies == nil {
+		o.CustomProxies = []MRSCustomProxy{}
+	}
+	o.DisabledCustomProxies = dedupNonEmptyStrings(o.DisabledCustomProxies)
+	o.CustomProxyOrder = dedupNonEmptyStrings(o.CustomProxyOrder)
+	if o.ExtraGroups == nil {
+		o.ExtraGroups = []MRSProxyGroup{}
+	}
+	normalizeMRSGroupMembers(o.ExtraGroups)
+	normalizeMRSPolicies(o.ExtraNameserverPolicy)
+	if o.CustomConfig != nil {
+		o.CustomConfig.normalizeArrays()
+	}
+	o.DisabledGroups = dedupNonEmptyStrings(o.DisabledGroups)
+	o.GroupOrder = dedupNonEmptyStrings(o.GroupOrder)
+	if o.ExtraRules == nil {
+		o.ExtraRules = []MRSRuleItem{}
+	}
+	if o.DisabledRules == nil {
+		o.DisabledRules = []string{}
+	}
+	if o.ExtraRuleProviders == nil {
+		o.ExtraRuleProviders = []MRSRuleProvider{}
+	}
+	o.DisabledRuleProviders = dedupNonEmptyStrings(o.DisabledRuleProviders)
+	if o.ExtraFakeIPFilter == nil {
+		o.ExtraFakeIPFilter = []string{}
+	}
+	if o.ExtraNameserverPolicy == nil {
+		o.ExtraNameserverPolicy = []MRSDnsPolicy{}
+	}
+	if o.ExtraHosts == nil {
+		o.ExtraHosts = []MRSHostEntry{}
+	}
 }
 
 func DefaultGlobalMRSConfig() MRSConfig {

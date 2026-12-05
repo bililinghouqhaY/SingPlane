@@ -19,6 +19,7 @@ import {
   Menu,
   X,
   PanelLeft,
+  ShieldAlert,
   ShieldCheck,
   UserRound,
 } from 'lucide-vue-next'
@@ -30,6 +31,8 @@ import UsersView from './views/UsersView.vue'
 import NodesView from './views/NodesView.vue'
 import EndpointsView from './views/EndpointsView.vue'
 import MrsView from './views/MrsView.vue'
+import SubAuditView from './views/SubAuditView.vue'
+import SecurityView from './views/SecurityView.vue'
 import BackupsView from './views/BackupsView.vue'
 import SettingsView from './views/SettingsView.vue'
 import MemberLogin from './views/MemberLogin.vue'
@@ -47,6 +50,8 @@ const links = [
   { id: 'nodes', label: '物理节点', icon: Server, view: NodesView },
   { id: 'endpoints', label: '线路与中转', icon: Workflow, view: EndpointsView },
   { id: 'mrs', label: 'MRS 配置', icon: Layers, view: MrsView },
+  { id: 'audit', label: '订阅审计', icon: ShieldAlert, view: SubAuditView },
+  { id: 'security', label: '安全中心', icon: ShieldCheck, view: SecurityView },
   { id: 'backups', label: '备份与快照', icon: Archive, view: BackupsView },
   { id: 'settings', label: '系统设置', icon: SlidersHorizontal, view: SettingsView },
 ]
@@ -130,6 +135,7 @@ function otherSessionChanged(event: StorageEvent) {
 }
 async function logout() {
   signingOut.value = true
+  notice.value = null
   window.dispatchEvent(new Event('singplane-clear-secrets'))
   try {
     await api(adminMode ? 'auth/logout' : 'user-auth/logout', 'POST')
@@ -145,6 +151,7 @@ function endSession() {
   ++statusRequest
   checking.value = false
   statusError.value = ''
+  notice.value = null
   if (!adminMode) {
     member.value = { authenticated: false }
     return

@@ -3,11 +3,11 @@ package handler
 import (
 	"bytes"
 	"container/list"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io"
-	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -18,6 +18,8 @@ import (
 
 	"singplane/server/internal/auth"
 	"singplane/server/internal/db"
+	"singplane/server/internal/service"
+	"strconv"
 )
 
 func securityHeaders(next http.Handler) http.Handler {
@@ -56,6 +58,14 @@ func checkOrigin(allowed []string) func(http.Handler) http.Handler {
 					u, err := url.Parse(origin)
 					if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") ||
 						(!referer && (u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "")) || !slices.Contains(allowed, u.Scheme+"://"+u.Host) {
+						if g := requestSecGuard(r); g != nil {
+							_ = g.RecordEvent(r.Context(), service.SecurityEventInput{
+								Category: service.SecCatOriginViolation,
+								Severity: "warn",
+								ClientIP: service.ExtractClientIP(r),
+								Path:     r.URL.Path,
+							}, time.Now())
+						}
 						write(w, 403, db.Record{"error": "untrusted origin"})
 						return
 					}
@@ -105,22 +115,15 @@ func (l *limiter) allow(ip string, now time.Time) bool {
 	return true
 }
 func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		return "unknown"
-	}
-	addr = addr.Unmap()
-	// The production reverse proxy connects over loopback and replaces X-Real-IP.
-	if addr.IsLoopback() {
-		if real, err := netip.ParseAddr(r.Header.Get("X-Real-IP")); err == nil {
-			addr = real.Unmap()
+	raw := service.ExtractClientIP(r)
+	if ip, err := netip.ParseAddr(raw); err == nil {
+		ip = ip.Unmap()
+		if ip.Is6() {
+			return netip.PrefixFrom(ip, 64).Masked().String()
 		}
+		return ip.String()
 	}
-	return addr.String()
+	return raw
 }
 func (a *API) authRateKey(r *http.Request, member bool) (string, error) {
 	identity := ""
@@ -133,7 +136,7 @@ func (a *API) authRateKey(r *http.Request, member bool) (string, error) {
 		case strings.HasSuffix(r.URL.Path, "/init-login"), strings.HasSuffix(r.URL.Path, "/recovery/login"), strings.HasSuffix(r.URL.Path, "/passkey/login/begin"):
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
-				return "", bad("invalid authentication body")
+				return "", bodyDecodeError(err, "invalid authentication body")
 			}
 			r.Body = io.NopCloser(bytes.NewReader(body))
 			var login struct{ Username string }
@@ -145,28 +148,68 @@ func (a *API) authRateKey(r *http.Request, member bool) (string, error) {
 	hash := sha256.Sum256([]byte(identity))
 	return clientIP(r) + "|" + hex.EncodeToString(hash[:]), nil
 }
+
+type secGuardKey struct{}
+
+func requestSecGuard(r *http.Request) *service.SecurityGuard {
+	g, _ := r.Context().Value(secGuardKey{}).(*service.SecurityGuard)
+	return g
+}
+
+func (a *API) ipBanFilter(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g := a.secGuard()
+		r = r.WithContext(context.WithValue(r.Context(), secGuardKey{}, g))
+		if r.URL.Path == "/healthz" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ip := service.ExtractClientIP(r)
+		if banned, retryAfter := g.IsBanned(r.Context(), ip, time.Now()); banned {
+			if retryAfter > 0 {
+				w.Header().Set("Retry-After", strconv.FormatInt(retryAfter, 10))
+			}
+			write(w, http.StatusForbidden, db.Record{"error": "access temporarily blocked"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (a *API) rateLimits(next http.Handler) http.Handler {
 	admin, member, sub := newLimiter(20, 10), newLimiter(20, 10), newLimiter(60, 20)
+	adminIP, memberIP, agentSync := newLimiter(60, 25), newLimiter(60, 25), newLimiter(240, 60)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var l *limiter
-		key := clientIP(r)
+		var l, ipLimiter *limiter
+		ipKey := clientIP(r)
+		key := ipKey
 		switch p := r.URL.Path; {
 		case strings.HasPrefix(p, "/api/v1/auth/"):
-			l = admin
+			l, ipLimiter = admin, adminIP
 		case strings.HasPrefix(p, "/api/v1/user-auth/"):
-			l = member
+			l, ipLimiter = member, memberIP
 		case strings.HasPrefix(p, "/sub/"), strings.HasPrefix(p, "/mrs/"), p == "/" && r.URL.Query().Has("token"):
 			l = sub
+		case p == "/api/v1/agent/sync":
+			l = agentSync
 		}
 		if l == member || l == admin {
 			var err error
 			key, err = a.authRateKey(r, l == member)
 			if err != nil {
-				write(w, 400, db.Record{"error": err.Error()})
+				writeAPIError(w, r, err)
 				return
 			}
 		}
-		if l != nil && !l.allow(key, time.Now()) {
+		now := time.Now()
+		limited := (ipLimiter != nil && !ipLimiter.allow(ipKey, now)) || (l != nil && !l.allow(key, now))
+		if limited {
+			_ = a.secGuard().RecordEvent(r.Context(), service.SecurityEventInput{
+				Category: service.SecCatRateLimit,
+				Severity: "warn",
+				ClientIP: service.ExtractClientIP(r),
+				Path:     r.URL.Path,
+			}, now)
 			write(w, 429, db.Record{"error": "rate limit exceeded"})
 			return
 		}

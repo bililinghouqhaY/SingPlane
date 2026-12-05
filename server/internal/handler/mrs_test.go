@@ -33,7 +33,7 @@ func TestMRSAdminAndHostRoutes(t *testing.T) {
 	if j := get("/global"); j["mrs_domain"] != "mrs.example.com" || j["panel_node_filter"] == "(" {
 		t.Fatal(j)
 	}
-	c.call("PUT", "/api/v1/admin/settings", `{"sub_domain":"sub.example","panel_node_filter":"(?i)DE2"}`, 200)
+	c.call("PUT", "/api/v1/admin/settings", `{"sub_domain":"sub.example","panel_node_filter":"(?i)Edge-B"}`, 200)
 	c.call("PUT", "/api/v1/admin/settings", `{"panel_domain":"temp/a"}`, 400)
 	user := jsonObject(t, c.call("POST", "/api/v1/admin/users", `{"username":"Alice"}`, 200))
 	token := user["sub_token"].(string)
@@ -159,7 +159,7 @@ func TestMRSPortalStatusAndRotation(t *testing.T) {
 	j := me()
 	checkLinks(j, token, mrsToken)
 	member := j["user"].(map[string]any)
-	if len(j) != 9 || len(member) != 7 || member["username"] != "Alice" || len(j["passkeys"].([]any)) != 1 {
+	if len(j) != 14 || len(member) != 7 || member["username"] != "Alice" || len(j["passkeys"].([]any)) != 1 {
 		t.Fatal("portal projections")
 	}
 	var summary struct {
@@ -236,7 +236,7 @@ func TestMRSPortalStatusAndRotation(t *testing.T) {
 	if err := d.QueryRow("SELECT sub_token,mrs_token FROM users WHERE id=1").Scan(&next, &nextMRS); err != nil {
 		t.Fatal(err)
 	}
-	if len(rot) != 5 || next == token || nextMRS == mrsToken || next == nextMRS {
+	if len(rot) != 10 || next == token || nextMRS == mrsToken || next == nextMRS {
 		t.Fatal("rotation")
 	}
 	checkLinks(rot, next, nextMRS)

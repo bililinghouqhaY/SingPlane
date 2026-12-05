@@ -109,6 +109,8 @@ export interface Dashboard extends AnalyticsPeriod {
     total_nodes: number
     online_nodes: number
     paused_nodes: number
+    total_tcp_conns?: number | null
+    total_udp_conns?: number | null
     total_endpoints: number
     traffic_today_bytes: number
     traffic_month_bytes: number
@@ -162,18 +164,27 @@ export interface NodeItem {
   last_seen_at: number
   last_error: string
   last_mem_rss_kb: number
+  last_tcp_conns?: number | null
+  last_udp_conns?: number | null
   core_alive: boolean
   agent_version: string
   core_version?: string
   desired_core_version?: string
+  desired_agent_version?: string
+  probe_requested_at?: number
+  probes?: Partial<Record<ProbeService, ProbeResult>>
 }
 export type PhysicalNode = NodeItem
 export type WireFlag = boolean | 0 | 1
 export interface EndpointFields {
   name: string
-  protocol: 'vless' | 'hysteria2'
+  protocol: 'vless' | 'hysteria2' | 'anytls'
   physical_node_id: number
   relay_node_id: number | null
+  relay_managed: boolean
+  relay_listen_port: number
+  relay_target_host: string
+  relay_target_port: number
   inbound_tag: string
   tag_suffix: string
   listen_addr: string
@@ -195,6 +206,7 @@ export interface EndpointFields {
   hy2_obfs_password: string
   hy2_up_mbps: number
   hy2_down_mbps: number
+  anytls_padding_scheme?: string
   allow_normal: WireFlag
   allow_silver: WireFlag
   allow_gold: WireFlag
@@ -203,7 +215,10 @@ export interface EndpointFields {
   enabled: WireFlag
 }
 export type EndpointSecret = 'reality_private_key' | 'tls_key_pem' | 'hy2_obfs_password'
-export interface Endpoint extends Omit<EndpointFields, EndpointSecret>, Partial<Pick<EndpointFields, EndpointSecret>> {
+type OptionalEndpointFields = EndpointSecret | 'relay_listen_port' | 'relay_target_host' | 'relay_target_port'
+export interface Endpoint extends Omit<EndpointFields, OptionalEndpointFields | 'relay_managed'>,
+  Partial<Pick<EndpointFields, OptionalEndpointFields>> {
+  relay_managed?: WireFlag
   has_reality_private_key?: boolean
   has_tls_key_pem?: boolean
   has_hy2_obfs_password?: boolean
@@ -282,7 +297,12 @@ export interface MemberProfile {
   user: Pick<User, 'username' | 'tier' | 'upload_bytes' | 'download_bytes' |
     'traffic_limit_bytes' | 'reset_day' | 'expire_at'> & { uid?: string }
   sub_url: string
+  sub_singbox_url?: string
+  sub_base64_url?: string
+  sub_uri_url?: string
   clash_import_url: string
+  singbox_import_url?: string
+  shadowrocket_import_url?: string
   mrs_enabled: boolean
   mrs_url: string
   mrs_clash_import_url: string
@@ -368,6 +388,7 @@ export interface MRSProxyGroup {
   name: string
   category: 'base' | 'region' | 'platform' | 'custom'
   enabled: boolean
+  hidden?: boolean
   type: string
   proxies: string[]
   include_all: boolean
@@ -409,12 +430,17 @@ export interface MRSConfig {
 
 export interface UserMRSOverride {
   proxy_providers: MRSProxyProvider[]
+  disabled_providers: string[]
   custom_proxies: MRSCustomProxy[]
+  disabled_custom_proxies: string[]
+  custom_proxy_order: string[]
   extra_groups: MRSProxyGroup[]
   disabled_groups: string[]
+  group_order: string[]
   extra_rules: MRSRuleItem[]
   disabled_rules: string[]
   extra_rule_providers: MRSRuleProvider[]
+  disabled_rule_providers: string[]
   extra_fake_ip_filter: string[]
   extra_nameserver_policy: MRSDnsPolicy[]
   extra_hosts: MRSHostEntry[]
@@ -500,11 +526,15 @@ export interface AdminStatusNode {
   core_alive: number
   last_seen_at: number
   last_error: string
+  last_tcp_conns?: number | null
+  last_udp_conns?: number | null
   online: boolean
   uptime_60h: number
   uptime_30d: number
   bars_60h: UptimeBar[]
   bars_30d: UptimeBar[]
+  probes?: Partial<Record<ProbeService, ProbeResult>>
+  probe_requested_at?: number
 }
 
 export interface AdminStatusResponse {
@@ -512,4 +542,160 @@ export interface AdminStatusResponse {
   status_summary: AdminStatusSummary
   endpoints: AdminStatusEndpoint[]
   nodes: AdminStatusNode[]
+}
+
+export type ProbeService = 'openai' | 'claude' | 'gemini' | 'netflix' | 'youtube' | 'google'
+export type ProbeStatus = 'ok' | 'restricted' | 'blocked' | 'error'
+
+export interface ProbeResult {
+  service: ProbeService
+  status: ProbeStatus
+  region: string
+  latency_ms: number
+  detail: string
+  checked_at: number
+}
+
+export interface NodeProbeMatrixItem {
+  node_id: number
+  code: string
+  name: string
+  region: string
+  status: string
+  online: boolean
+  probe_requested_at: number
+  probes: Partial<Record<ProbeService, ProbeResult>>
+}
+
+export interface ProbeMatrixResponse {
+  generated_at: number
+  services: ProbeService[]
+  summary: Record<ProbeService, { ok: number; restricted: number; blocked: number; error: number; pending: number }>
+  nodes: NodeProbeMatrixItem[]
+}
+
+export interface SubAuditSummary {
+  total_pulls: number
+  unique_users: number
+  unique_ip_prefixes: number
+  anomaly_events: number
+  suspected_users: number
+}
+
+export interface SubAuditUserRisk {
+  user_id: number
+  uid: string
+  username: string
+  tier: Tier
+  pulls_window: number
+  distinct_ips_window: number
+  distinct_uas_window: number
+  anomaly_count: number
+  last_pull_at: number
+  last_client_family: string
+  last_ip_masked: string
+  risk_level: 'normal' | 'watch' | 'high'
+}
+
+export interface SubAuditLogEntry {
+  id: number
+  user_id: number
+  uid: string
+  username: string
+  kind: 'sub' | 'mrs' | 'legacy'
+  format: string
+  ip_masked: string
+  client_family: string
+  user_agent: string
+  status_code: number
+  anomaly_reason: string
+  created_at: number
+}
+
+export interface SubAuditResponse {
+  hours: number
+  summary: SubAuditSummary
+  users: SubAuditUserRisk[]
+  logs: SubAuditLogEntry[]
+}
+
+export type SecuritySeverity = 'info' | 'warn' | 'high' | 'critical'
+
+export interface SecurityEvent {
+  id: number
+  category: string
+  severity: SecuritySeverity
+  ip_masked: string
+  ip_prefix: string
+  user_id: number | null
+  username: string
+  node_id: number | null
+  node_code: string
+  path: string
+  detail: string
+  action_taken: string
+  created_at: number
+}
+
+export interface IPBan {
+  id: number
+  version?: string
+  ip_masked: string
+  ip_prefix: string
+  reason: string
+  source: 'auto' | 'manual'
+  hit_count: number
+  expires_at: number
+  created_at: number
+}
+
+export interface SecurityOverviewResponse {
+  hours: number
+  summary: {
+    total_events: number
+    high_events: number
+    token_bruteforce_events: number
+    auth_failure_events: number
+    rate_limit_events: number
+    active_bans: number
+    sharing_alerts: number
+  }
+  by_category: { category: string; count: number }[]
+  events: SecurityEvent[]
+  bans: IPBan[]
+}
+
+export interface ActiveDeviceSession {
+  node_code: string
+  node_name: string
+  tag_suffix: string
+  ip_masked: string
+  ip_prefix: string
+  conn_count: number
+  last_seen_at: number
+}
+
+export interface ActiveDeviceUser {
+  user_id: number
+  uid: string
+  username: string
+  tier: Tier
+  active_prefixes: number
+  active_nodes: number
+  total_conns: number
+  last_seen_at: number
+  exceeded: boolean
+  sessions: ActiveDeviceSession[]
+}
+
+export interface ActiveDevicesResponse {
+  window_minutes: number
+  ip_limit: number
+  generated_at: number
+  summary: {
+    active_users: number
+    total_prefixes: number
+    flagged_users: number
+  }
+  users: ActiveDeviceUser[]
 }

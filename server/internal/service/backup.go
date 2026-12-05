@@ -14,7 +14,7 @@ import (
 	"singplane/server/internal/db"
 )
 
-var mrsBackupKeys = []string{"mrs_global_config", "panel_domain", "sub_domain", "panel_proxy_group", "panel_node_filter", "mrs_global_updated_at"}
+var mrsBackupKeys = []string{"mrs_global_config", "panel_domain", "sub_domain", "panel_proxy_group", "panel_node_filter", "panel_group_hidden", "mrs_global_updated_at"}
 
 func mrsBackupKey(k string) bool {
 	return slices.Contains(mrsBackupKeys, k)
@@ -38,7 +38,7 @@ type backupTable struct {
 }
 
 func (b *Backup) tables() []backupTable {
-	return []backupTable{{"nodes", &b.Nodes, "id"}, {"endpoints", &b.Endpoints, "id"}, {"users", &b.Users, "id"}, {"singbox_releases", &b.Releases, "version,arch"}}
+	return []backupTable{{"nodes", &b.Nodes, "id"}, {"endpoints", &b.Endpoints, "id"}, {"users", &b.Users, "id"}, {"singbox_releases", &b.Releases, "version,arch"}, {"agent_releases", &b.AgentReleases, "version,arch"}}
 }
 
 func captureBackup(ctx context.Context, tx *sql.Tx, scope string, now time.Time) (*Backup, error) {
@@ -53,6 +53,9 @@ func captureBackup(ctx context.Context, tx *sql.Tx, scope string, now time.Time)
 	}
 	for _, row := range settings {
 		k := row["key"].(string)
+		if k == "_sub_audit_key" {
+			continue
+		}
 		if scope == "full" || mrsBackupKey(k) {
 			b.Settings[k] = row["value"].(string)
 		}
@@ -237,7 +240,7 @@ func writeBackupTable(ctx context.Context, tx *sql.Tx, table backupTable, upsert
 		marks[idIndex] = "coalesce((SELECT id FROM users WHERE uid=" + uid + "), (SELECT " + id + " WHERE NOT EXISTS(SELECT 1 FROM users WHERE id=" + id + ")))"
 	}
 	stmt := "INSERT INTO " + table.name + "(" + strings.Join(names, ",") + ") VALUES(" + strings.Join(marks, ",") + ")"
-	if upsert && table.name != "singbox_releases" {
+	if upsert && table.name != "singbox_releases" && table.name != "agent_releases" {
 		stmt += " ON CONFLICT(id) DO UPDATE SET " + strings.Join(updates, ",")
 	}
 	prepared, err := tx.PrepareContext(ctx, stmt)
@@ -246,10 +249,45 @@ func writeBackupTable(ctx context.Context, tx *sql.Tx, table backupTable, upsert
 	}
 	defer prepared.Close()
 	for _, row := range *table.rows {
-		if _, ok := row["sort_order"]; table.name == "nodes" && !ok && row != nil {
-			// Supply the legacy default without changing the checksummed snapshot.
-			row = maps.Clone(row)
-			row["sort_order"] = json.Number("100")
+		if row != nil {
+			// Supply legacy defaults for newer columns without mutating the checksummed snapshot.
+			cloned := false
+			setDefault := func(k string, v any) {
+				if _, ok := row[k]; !ok {
+					if !cloned {
+						row = maps.Clone(row)
+						cloned = true
+					}
+					row[k] = v
+				}
+			}
+			switch table.name {
+			case "nodes":
+				setDefault("sort_order", json.Number("100"))
+				setDefault("desired_agent_version", "")
+				setDefault("probe_requested_at", json.Number("0"))
+				setDefault("last_tcp_conns", json.Number("0"))
+				setDefault("last_udp_conns", json.Number("0"))
+			case "endpoints":
+				setDefault("anytls_padding_scheme", "")
+				setDefault("relay_managed", json.Number("0"))
+				setDefault("relay_listen_port", json.Number("0"))
+				setDefault("relay_target_host", "")
+				setDefault("relay_target_port", json.Number("0"))
+				if row["relay_managed"] == json.Number("1") {
+					host, _ := row["relay_target_host"].(string)
+					normalized, err := NormalizeRelayTargetHost(host)
+					if err != nil || row["relay_node_id"] == nil {
+						return invalidBackup("invalid managed relay destination")
+					}
+					if normalized != host {
+						row = maps.Clone(row)
+						row["relay_target_host"] = normalized
+					}
+				}
+			case "users":
+				setDefault("anytls_password", "")
+			}
 		}
 		if len(row) != len(names) {
 			return invalidBackup("incorrect columns in " + table.name)
@@ -276,7 +314,12 @@ func writeBackupTable(ctx context.Context, tx *sql.Tx, table backupTable, upsert
 					return invalidBackup("expected number in " + table.name + "." + names[i])
 				}
 				if col.DatabaseTypeName() == "INTEGER" {
-					args[i], err = n.Int64()
+					var integer int64
+					integer, err = n.Int64()
+					if table.name == "nodes" && (names[i] == "last_tcp_conns" || names[i] == "last_udp_conns") {
+						integer = clampConnectionCount(integer)
+					}
+					args[i] = integer
 				} else {
 					args[i], err = n.Float64()
 				}
@@ -361,8 +404,9 @@ func (b *Backup) prepareFullRestore(ctx context.Context, tx *sql.Tx) error {
 	for _, stmt := range []string{
 		"UPDATE nodes SET code=hex(randomblob(24)),node_token=hex(randomblob(24))",
 		"UPDATE endpoints SET name=hex(randomblob(24)),inbound_tag=hex(randomblob(24)),tag_suffix=hex(randomblob(24))",
-		"UPDATE users SET username=hex(randomblob(24)),sub_token=hex(randomblob(24)),mrs_token='',proxy_uuid=hex(randomblob(24)),hy2_password=hex(randomblob(24))",
+		"UPDATE users SET username=hex(randomblob(24)),sub_token=hex(randomblob(24)),mrs_token='',proxy_uuid=hex(randomblob(24)),hy2_password=hex(randomblob(24)),anytls_password=''",
 		"DELETE FROM singbox_releases",
+		"DELETE FROM agent_releases",
 	} {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return err
@@ -383,8 +427,17 @@ func (b *Backup) apply(ctx context.Context, tx *sql.Tx, scope string) (BackupSta
 				return stats, nil, err
 			}
 		}
+		missingAnyTLS, err := db.Rows(ctx, tx, "SELECT id FROM users WHERE anytls_password=''")
+		if err != nil {
+			return stats, nil, err
+		}
+		for _, row := range missingAnyTLS {
+			if _, err := tx.ExecContext(ctx, "UPDATE users SET anytls_password=? WHERE id=?", db.Token(), row["id"]); err != nil {
+				return stats, nil, err
+			}
+		}
 		stats.Nodes, stats.Endpoints, stats.Users = len(b.Nodes), len(b.Endpoints), len(b.Users)
-		if _, err := tx.ExecContext(ctx, "DELETE FROM system_settings"); err != nil {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM system_settings WHERE key<>'_sub_audit_key'"); err != nil {
 			return stats, nil, err
 		}
 	} else {
@@ -395,13 +448,28 @@ func (b *Backup) apply(ctx context.Context, tx *sql.Tx, scope string) (BackupSta
 		}
 	}
 	for key, value := range b.Settings {
-		if scope == "mrs" && !mrsBackupKey(key) {
+		if key == "_sub_audit_key" || (scope == "mrs" && !mrsBackupKey(key)) {
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, "INSERT INTO system_settings(key,value) VALUES(?,?)", key, value); err != nil {
 			return stats, nil, err
 		}
 		stats.Settings++
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO system_settings(key,value) VALUES('panel_group_hidden','true')"); err != nil {
+		return stats, nil, err
+	}
+	if scope == "full" {
+		for k, v := range db.Defaults {
+			if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO system_settings(key,value) VALUES(?,?)", k, v); err != nil {
+				return stats, nil, err
+			}
+		}
+		for _, secretKey := range []string{"_member_descriptor_key", "_sub_audit_key"} {
+			if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO system_settings(key,value) VALUES(?,?)", secretKey, db.Token()); err != nil {
+				return stats, nil, err
+			}
+		}
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM user_mrs_configs"); err != nil {
 		return stats, nil, err

@@ -13,7 +13,7 @@ import MrsPreviewModal from '../components/mrs/MrsPreviewModal.vue'
 import MrsCloneModal from '../components/mrs/MrsCloneModal.vue'
 import MrsScopeNav from '../components/mrs/MrsScopeNav.vue'
 import { api, ApiError, createBackupSnapshot, errorText, importMrsYaml, items, notify, previewMrs, useAction, useResource } from '../lib/api'
-import { explicitRuleUrls, providerError, redactPreviewText, redactPreviewYaml, templateProviderError } from '../lib/mrs'
+import { explicitRuleUrls, mergeByName, providerError, redactPreviewText, redactPreviewYaml, reorderByName, templateProviderError } from '../lib/mrs'
 import { fetchMrsDraft } from '../lib/mrsDraft'
 import { useSecretLifetime } from '../lib/secrets'
 import type { MRSConfig, MRSGlobalResponse, MRSPreviewResponse, MRSUserDetailResponse, UserMRSOverride, UserMRSSummary } from '../types'
@@ -133,16 +133,30 @@ const urlError = computed(() => {
 })
 const groupNames = computed(() => {
   const overlay = inherited.value
-  const groups = full.value?.proxy_groups ?? [
-    ...(savedConfig.value?.proxy_groups ?? []).filter(group => !overlay?.disabled_groups?.includes(group.name)),
-    ...(overlay?.extra_groups ?? []),
-  ]
+  const groups = full.value?.proxy_groups ?? reorderByName(
+    mergeByName(savedConfig.value?.proxy_groups ?? [], overlay?.extra_groups ?? [], g => g.name),
+    overlay?.group_order,
+    g => g.name,
+  ).filter(group => !overlay?.disabled_groups?.includes(group.name))
   return [...new Set(groups.filter(g => g.enabled).map(g => g.name))]
+})
+const customProxyNames = computed(() => {
+  const overlay = inherited.value
+  const proxies = full.value?.custom_proxies ?? reorderByName(
+    mergeByName(savedConfig.value?.custom_proxies ?? [], overlay?.custom_proxies ?? [], p => p.name),
+    overlay?.custom_proxy_order,
+    p => p.name,
+  ).filter(p => !overlay?.disabled_custom_proxies?.includes(p.name))
+  return [...new Set(proxies.filter(p => p.enabled && p.name).map(p => p.name))]
 })
 const providerNames = computed(() => {
   const config = full.value ?? savedConfig.value
-  const providers = [...(config?.proxy_providers ?? []), ...(inherited.value?.proxy_providers ?? [])]
-  const names = providers.filter(p => p.enabled).map(p => p.name)
+  const overlay = inherited.value
+  const merged = overlay
+    ? mergeByName(config?.proxy_providers ?? [], overlay.proxy_providers ?? [], p => p.name)
+      .filter(p => !overlay.disabled_providers?.includes(p.name))
+    : (config?.proxy_providers ?? [])
+  const names = merged.filter(p => p.enabled).map(p => p.name)
   if (config?.builtin_provider.enabled) names.unshift(config.builtin_provider.name)
   return [...new Set(names)]
 })
@@ -253,6 +267,7 @@ function readFile(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   if (file) run(async () => {
+    if (file.size > 512 * 1024) throw new Error('模板文件超过 512 KB 大小限制')
     const current = importLifetime.guard()
     const text = await file.text()
     if (current()) yamlInput.value = text
@@ -265,16 +280,20 @@ function importYaml() {
     const current = importLifetime.guard()
     const yamlError = templateProviderError(yamlInput.value)
     if (yamlError) throw new Error(yamlError)
-    const result = await importMrsYaml(yamlInput.value)
-    if (!current()) return
-    const { proxy_providers, rule_providers, builtin_provider } = result.config
-    const error = providerError(proxy_providers ?? [], rule_providers ?? [], builtin_provider)
-    if (error) throw new Error(error)
-    global.value.config = explicitRuleUrls(result.config)
-    importWarnings.value = (result.warnings ?? []).map(redactPreviewText)
-    importOpen.value = false
-    yamlInput.value = ''
-    notify(importWarnings.value.length ? 'YAML 已导入 · ' + importWarnings.value.join('；') : 'YAML 已载入编辑器，请检查后保存')
+    try {
+      const result = await importMrsYaml(yamlInput.value)
+      if (!current()) return
+      const { proxy_providers, rule_providers, builtin_provider } = result.config
+      const error = providerError(proxy_providers ?? [], rule_providers ?? [], builtin_provider)
+      if (error) throw new Error(error)
+      global.value.config = explicitRuleUrls(result.config)
+      importWarnings.value = (result.warnings ?? []).map(redactPreviewText)
+      importOpen.value = false
+      yamlInput.value = ''
+      notify(importWarnings.value.length ? 'YAML 已导入 · ' + importWarnings.value.join('；') : 'YAML 已载入编辑器，请检查后保存')
+    } catch (e) {
+      throw new Error(redactPreviewText(errorText(e)))
+    }
   })
 }
 const previewOpen = ref(false)
@@ -300,7 +319,7 @@ async function showPreview() {
   try {
     const profile = user.value
     const draft = scope.value === 'user' && profile
-      ? { user_id: profile.user_id, mode: profile.mode, node_prefix: profile.node_prefix, user_override: userPayload(profile).override }
+      ? { user_id: profile.user_id, expected_uid: profile.uid, mode: profile.mode, node_prefix: profile.node_prefix, user_override: userPayload(profile).override }
       : { global_config: global.value.config, ...panelRouting(global.value) }
     const result = await previewMrs(draft)
     if (request === previewRequest) preview.value = { stats: result.stats, yaml: redactPreviewYaml(result.yaml), warnings: (result.warnings ?? []).map(redactPreviewText) }
@@ -384,20 +403,25 @@ async function showPreview() {
                 <MrsProvidersTab v-if="tab === 'providers'" mode="global" v-model:builtin-provider="full.builtin_provider"
                   v-model:proxy-providers="full.proxy_providers" v-model:custom-proxies="full.custom_proxies" />
                 <MrsGroupsTab v-else-if="tab === 'groups'" mode="global" v-model:groups="full.proxy_groups"
-                  :available-group-names="groupNames" :available-provider-names="providerNames" />
+                  :available-group-names="groupNames" :available-provider-names="providerNames" :available-proxy-names="customProxyNames" />
                 <MrsRulesTab ref="ruleEditor" v-else-if="tab === 'rules'" mode="global" v-model:rules="full.rules" :target-groups="groupNames" />
                 <MrsRuleProvidersTab v-else-if="tab === 'ruleProviders'" v-model:providers="full.rule_providers" />
                 <MrsNetworkDnsTab v-else mode="global" v-model:basic="full.basic" v-model:dns="full.dns" />
               </template>
               <template v-else-if="inherited && user && savedConfig">
                 <MrsProvidersTab v-if="tab === 'providers'" mode="user" v-model:node-prefix="user.node_prefix"
-                  v-model:proxy-providers="inherited.proxy_providers" v-model:custom-proxies="inherited.custom_proxies" />
+                  v-model:proxy-providers="inherited.proxy_providers" :global-proxy-providers="savedConfig.proxy_providers"
+                  v-model:disabled-providers="inherited.disabled_providers"
+                  v-model:custom-proxies="inherited.custom_proxies" :global-custom-proxies="savedConfig.custom_proxies"
+                  v-model:disabled-custom-proxies="inherited.disabled_custom_proxies" v-model:custom-proxy-order="inherited.custom_proxy_order" />
                 <MrsGroupsTab v-else-if="tab === 'groups'" mode="user" v-model:groups="inherited.extra_groups"
                   :global-groups="savedConfig.proxy_groups" v-model:disabled-groups="inherited.disabled_groups"
-                  :available-group-names="groupNames" :available-provider-names="providerNames" />
+                  v-model:group-order="inherited.group_order" :available-group-names="groupNames"
+                  :available-provider-names="providerNames" :available-proxy-names="customProxyNames" />
                 <MrsRulesTab ref="ruleEditor" v-else-if="tab === 'rules'" mode="user" v-model:rules="inherited.extra_rules"
                   :global-rules="savedConfig.rules" v-model:disabled-rules="inherited.disabled_rules" :target-groups="groupNames" />
-                <MrsRuleProvidersTab v-else-if="tab === 'ruleProviders'" v-model:providers="inherited.extra_rule_providers" />
+                <MrsRuleProvidersTab v-else-if="tab === 'ruleProviders'" mode="user" v-model:providers="inherited.extra_rule_providers"
+                  :global-providers="savedConfig.rule_providers" v-model:disabled-providers="inherited.disabled_rule_providers" />
                 <MrsNetworkDnsTab v-else mode="user" v-model:extra-fake-ip-filter="inherited.extra_fake_ip_filter"
                   v-model:extra-nameserver-policy="inherited.extra_nameserver_policy" v-model:extra-hosts="inherited.extra_hosts" />
               </template>

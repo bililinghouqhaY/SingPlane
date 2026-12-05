@@ -52,12 +52,22 @@ rules: ['MATCH,SingPlane']
 
 var Defaults = map[string]string{
 	"sub_domain": "", "panel_domain": "", "mrs_domain": "", "mrs_global_config": "",
-	"panel_proxy_group": "SingPlane 面板专线", "panel_node_filter": "(?i)panel|control|edge-1",
+	"panel_proxy_group": "SingPlane 面板专线", "panel_node_filter": "(?i)panel|control|edge-1", "panel_group_hidden": "true",
 	"tg_bot_token": "", "tg_chat_id": "", "tg_enabled": "false", "clash_template_yaml": Template,
 	"sub_enable_ipv6": "false", "sub_enable_fakeip": "true", "sub_base_url": "https://sub.example.com",
 	"panel_base_url": "https://panel.example.com", "legacy_tier_tokens": "{}",
 	"singbox_target_version": "", "singbox_release_base": "https://sub.example.com/downloads",
 	"singbox_sha256_amd64": "", "singbox_sha256_arm64": "",
+	"agent_target_version": "", "agent_release_base": "https://sub.example.com/downloads",
+	"agent_sha256_amd64": "", "agent_sha256_arm64": "",
+	"sub_audit_enabled": "true", "sub_leak_window_minutes": "60",
+	"sub_leak_ip_threshold": "5", "sub_leak_req_threshold": "30",
+	"probe_enabled": "true", "probe_interval_minutes": "360", "probe_timeout_secs": "6",
+	"sec_block_private_egress": "true", "sec_block_smtp_egress": "true",
+	"sec_block_bt_egress": "true", "sec_track_active_ips": "true",
+	"active_ip_window_minutes": "10", "active_ip_limit": "4",
+	"token_bruteforce_window_minutes": "10", "token_bruteforce_threshold": "25",
+	"auto_ban_minutes": "30", "hourly_traffic_spike_gb": "30",
 }
 
 func Token() string {
@@ -121,6 +131,9 @@ func Open(path string, output io.Writer) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(abs), 0700); err != nil {
 		return nil, err
 	}
+	if info, err := os.Lstat(abs); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("database path cannot be a symlink")
+	}
 	file, err := os.OpenFile(abs, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
@@ -128,6 +141,7 @@ func Open(path string, output io.Writer) (*sql.DB, error) {
 	if err := file.Close(); err != nil {
 		return nil, err
 	}
+	_ = os.Chmod(abs, 0600)
 	params := url.Values{}
 	for _, v := range []string{"journal_mode(WAL)", "synchronous(NORMAL)", "busy_timeout(5000)", "foreign_keys(ON)", "temp_store(MEMORY)"} {
 		params.Add("_pragma", v)
@@ -161,9 +175,17 @@ func initialize(conn *sql.DB, dir string, output io.Writer) error {
 			return err
 		}
 	}
-	for _, column := range []string{"core_version", "desired_core_version"} {
+	for _, column := range []string{"core_version", "desired_core_version", "desired_agent_version"} {
 		_, err := tx.Exec("ALTER TABLE nodes ADD COLUMN " + column + " TEXT NOT NULL DEFAULT ''")
 		if err != nil && !strings.Contains(err.Error(), "duplicate column name: "+column) {
+			return err
+		}
+	}
+	if _, err := tx.Exec("ALTER TABLE nodes ADD COLUMN probe_requested_at INTEGER NOT NULL DEFAULT 0"); err != nil && !strings.Contains(err.Error(), "duplicate column name: probe_requested_at") {
+		return err
+	}
+	for _, column := range []string{"last_tcp_conns", "last_udp_conns"} {
+		if _, err := tx.Exec("ALTER TABLE nodes ADD COLUMN " + column + " INTEGER NOT NULL DEFAULT 0"); err != nil && !strings.Contains(err.Error(), "duplicate column name: "+column) {
 			return err
 		}
 	}
@@ -173,11 +195,26 @@ func initialize(conn *sql.DB, dir string, output io.Writer) error {
 	if _, err := tx.Exec("ALTER TABLE nodes ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 100"); err != nil && !strings.Contains(err.Error(), "duplicate column name: sort_order") {
 		return err
 	}
-	for _, field := range []string{"init_password_hash TEXT NOT NULL DEFAULT ''", "init_password_expires_at INTEGER NOT NULL DEFAULT 0", "must_enroll_passkey INTEGER NOT NULL DEFAULT 0", "mrs_token TEXT NOT NULL DEFAULT ''"} {
+	for _, field := range []string{
+		"anytls_padding_scheme TEXT NOT NULL DEFAULT ''",
+		"relay_managed INTEGER NOT NULL DEFAULT 0 CHECK(relay_managed IN (0,1))",
+		"relay_listen_port INTEGER NOT NULL DEFAULT 0 CHECK(relay_listen_port BETWEEN 0 AND 65535)",
+		"relay_target_host TEXT NOT NULL DEFAULT ''",
+		"relay_target_port INTEGER NOT NULL DEFAULT 0 CHECK(relay_target_port BETWEEN 0 AND 65535)",
+	} {
+		column, _, _ := strings.Cut(field, " ")
+		if _, err := tx.Exec("ALTER TABLE endpoints ADD COLUMN " + field); err != nil && !strings.Contains(err.Error(), "duplicate column name: "+column) {
+			return err
+		}
+	}
+	for _, field := range []string{"init_password_hash TEXT NOT NULL DEFAULT ''", "init_password_expires_at INTEGER NOT NULL DEFAULT 0", "must_enroll_passkey INTEGER NOT NULL DEFAULT 0", "mrs_token TEXT NOT NULL DEFAULT ''", "anytls_password TEXT NOT NULL DEFAULT ''"} {
 		column, _, _ := strings.Cut(field, " ")
 		if _, err := tx.Exec("ALTER TABLE users ADD COLUMN " + field); err != nil && !strings.Contains(err.Error(), "duplicate column name: "+column) {
 			return err
 		}
+	}
+	if _, err := tx.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_anytls_password ON users(anytls_password) WHERE anytls_password <> ''"); err != nil {
+		return err
 	}
 	if _, err := tx.Exec("UPDATE users SET mrs_token='' WHERE mrs_token<>'' AND mrs_token IN (SELECT sub_token FROM users)"); err != nil {
 		return err
@@ -195,8 +232,14 @@ func initialize(conn *sql.DB, dir string, output io.Writer) error {
 			return err
 		}
 	}
-	if _, err := tx.Exec("UPDATE system_settings SET value=? WHERE key='panel_node_filter' AND value=?", Defaults["panel_node_filter"], "(?i)德国-2|DE2"); err != nil {
+	missingAnyTLS, err := Rows(ctx, tx, "SELECT id FROM users WHERE anytls_password=''")
+	if err != nil {
 		return err
+	}
+	for _, row := range missingAnyTLS {
+		if _, err := tx.Exec("UPDATE users SET anytls_password=? WHERE id=?", Token(), row["id"]); err != nil {
+			return err
+		}
 	}
 	for k, v := range Defaults {
 		if _, err = tx.Exec("INSERT OR IGNORE INTO system_settings VALUES(?,?)", k, v); err != nil {
@@ -219,6 +262,9 @@ func initialize(conn *sql.DB, dir string, output io.Writer) error {
 		return err
 	}
 	if _, err := tx.Exec("INSERT OR IGNORE INTO system_settings VALUES('_member_descriptor_key',?)", Token()); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("INSERT OR IGNORE INTO system_settings VALUES('_sub_audit_key',?)", Token()); err != nil {
 		return err
 	}
 	// Upgraded installations may already have both a passkey and a live bootstrap secret.

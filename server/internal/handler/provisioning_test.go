@@ -87,7 +87,7 @@ func TestAgentCoreUpdate(t *testing.T) {
 	c, d, token := setup(t)
 	login(c, token)
 	const nodes = "/api/v1/admin/nodes"
-	node := jsonObject(t, c.call("POST", nodes, `{"code":"de2","name":"Germany"}`, 200))
+	node := jsonObject(t, c.call("POST", nodes, `{"code":"edge-b","name":"Germany"}`, 200))
 	hash := ""
 	syncNode := func(stats string) map[string]any {
 		t.Helper()
@@ -184,8 +184,8 @@ func TestAdminRolloutAndInstall(t *testing.T) {
 	c.call("POST", fleet, `{"version":"1"}`, 401)
 	c.call("POST", single, `{"version":"1"}`, 401)
 	login(c, token)
-	c.call("POST", nodes, `{"code":"de2","name":"Germany"}`, 200)
-	c.call("POST", nodes, `{"code":"co1","name":"Colombia","arch":"arm64","desired_core_version":"1.13.9"}`, 200)
+	c.call("POST", nodes, `{"code":"edge-b","name":"Germany"}`, 200)
+	c.call("POST", nodes, `{"code":"edge-c","name":"Colombia","arch":"arm64","desired_core_version":"1.13.9"}`, 200)
 	install := func(query string) string {
 		t.Helper()
 		return jsonObject(t, c.call("GET", nodes+"/1/install-cmd"+query, "", 200))["command"].(string)

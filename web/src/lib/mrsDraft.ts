@@ -12,11 +12,11 @@ export async function fetchMrsDraft(id: number, expectedUid: string): Promise<MR
 }
 
 export const copySections = [
-  { id: 'providers', label: '订阅源', keys: ['proxy_providers'] },
-  { id: 'proxies', label: '自定义静态节点', keys: ['custom_proxies'] },
-  { id: 'groups', label: '专属策略组与禁用的全局分组', keys: ['extra_groups', 'disabled_groups'] },
+  { id: 'providers', label: '订阅源与禁用的全局订阅源', keys: ['proxy_providers', 'disabled_providers'] },
+  { id: 'proxies', label: '自定义静态节点、禁用与顺序', keys: ['custom_proxies', 'disabled_custom_proxies', 'custom_proxy_order'] },
+  { id: 'groups', label: '专属策略组、禁用与排序', keys: ['extra_groups', 'disabled_groups', 'group_order'] },
   { id: 'rules', label: '前置分流规则与禁用的全局规则', keys: ['extra_rules', 'disabled_rules'] },
-  { id: 'ruleProviders', label: '专属 MRS 规则集', keys: ['extra_rule_providers'] },
+  { id: 'ruleProviders', label: '专属 MRS 规则集与禁用的全局规则集', keys: ['extra_rule_providers', 'disabled_rule_providers'] },
   { id: 'network', label: 'DNS / Fake-IP / Hosts 覆写', keys: ['extra_nameserver_policy', 'extra_fake_ip_filter', 'extra_hosts'] },
 ] as const
 export type SectionId = typeof copySections[number]['id']
@@ -26,8 +26,15 @@ export function copySource(profile: MRSUserDetailResponse): UserMRSOverride {
   const config = profile.override.custom_config
   if (!config) throw new Error('来源用户缺少独立配置')
   return normalizeOverride({
-    proxy_providers: config.proxy_providers, custom_proxies: config.custom_proxies,
-    extra_groups: config.proxy_groups, extra_rules: config.rules, extra_rule_providers: config.rule_providers,
+    proxy_providers: config.proxy_providers,
+    disabled_providers: [],
+    custom_proxies: config.custom_proxies,
+    disabled_custom_proxies: [],
+    custom_proxy_order: config.custom_proxies.map(p => p.name).filter(Boolean),
+    extra_groups: config.proxy_groups,
+    group_order: config.proxy_groups.map(g => g.name).filter(Boolean),
+    extra_rules: config.rules, extra_rule_providers: config.rule_providers,
+    disabled_rule_providers: [],
     extra_nameserver_policy: config.dns?.nameserver_policy, extra_fake_ip_filter: config.dns?.fake_ip_filter,
     extra_hosts: config.dns?.hosts, disabled_groups: [], disabled_rules: [], custom_config: null,
   })
@@ -44,9 +51,11 @@ export function copyOverrides(target: UserMRSOverride, source: UserMRSOverride, 
   for (const section of copySections) {
     if (!selected.includes(section.id)) continue
     for (const key of section.keys) {
-      const rows: unknown[] = replace ? [] : [...target[key]]
+      const targetList = target[key] ?? []
+      const sourceList = source[key] ?? []
+      const rows: unknown[] = replace ? [] : [...targetList]
       const seen = new Set(rows.map(itemKey))
-      for (const row of source[key]) {
+      for (const row of sourceList) {
         const signature = itemKey(row)
         if (replace || !seen.has(signature)) {
           rows.push(JSON.parse(JSON.stringify(row)))

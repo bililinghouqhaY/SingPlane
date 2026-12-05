@@ -175,12 +175,12 @@ func TestAdminAndAuthRoutes(t *testing.T) {
 		t.Fatal("rotation")
 	}
 	c.call("GET", "/sub/"+u["sub_token"].(string), "", 404)
-	node := jsonObject(t, c.call("POST", base+"/nodes", `{"code":"de2","name":"Germany"}`, 200))
+	node := jsonObject(t, c.call("POST", base+"/nodes", `{"code":"edge-b","name":"Germany"}`, 200))
 	if node["node_token"] == "" {
 		t.Fatal("missing node token")
 	}
 	c.call("PUT", base+"/nodes/1", `{"traffic_quota_bytes":1000}`, 200)
-	c.call("POST", base+"/endpoints", `{"name":"DE2","physical_node_id":1,"inbound_tag":"v-de","protocol":"vless","listen_port":443,"client_port":8443,"client_host":"de.example"}`, 200)
+	c.call("POST", base+"/endpoints", `{"name":"Edge-B","physical_node_id":1,"inbound_tag":"v-de","protocol":"vless","listen_port":443,"client_port":8443,"client_host":"de.example"}`, 200)
 	c.call("PUT", base+"/endpoints/1", `{"allow_normal":true}`, 200)
 	nodes := jsonObject(t, c.call("GET", base+"/nodes", "", 200))["items"].([]any)
 	nodeInfo := nodes[0].(map[string]any)
@@ -189,7 +189,7 @@ func TestAdminAndAuthRoutes(t *testing.T) {
 	}
 	c.call("GET", base+"/users", "", 200)
 	endpoints := jsonObject(t, c.call("GET", base+"/endpoints", "", 200))["items"].([]any)
-	if endpoints[0].(map[string]any)["physical_node_code"] != "de2" {
+	if endpoints[0].(map[string]any)["physical_node_code"] != "edge-b" {
 		t.Fatal("endpoint join")
 	}
 	c.call("GET", base+"/nodes/1/install-cmd", "", 200)

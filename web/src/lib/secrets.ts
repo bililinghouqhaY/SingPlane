@@ -8,29 +8,35 @@ export function useSecretLifetime(clear: () => void) {
     clear()
   }
   function onVisibility() {
-    if (document.hidden) invalidate()
+    if (typeof document !== 'undefined' && document.hidden) invalidate()
   }
   function onRestore(event: PageTransitionEvent) {
     if (event.persisted) invalidate()
   }
   onMounted(() => {
-    document.addEventListener('visibilitychange', onVisibility)
-    window.addEventListener('pagehide', invalidate)
-    window.addEventListener('pageshow', onRestore)
-    window.addEventListener('singplane-clear-secrets', invalidate)
-    window.addEventListener('singplane-session-ended', invalidate)
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function')
+      document.addEventListener('visibilitychange', onVisibility)
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('pagehide', invalidate)
+      window.addEventListener('pageshow', onRestore)
+      window.addEventListener('singplane-clear-secrets', invalidate)
+      window.addEventListener('singplane-session-ended', invalidate)
+    }
   })
   onBeforeUnmount(() => {
     invalidate()
-    document.removeEventListener('visibilitychange', onVisibility)
-    window.removeEventListener('pagehide', invalidate)
-    window.removeEventListener('pageshow', onRestore)
-    window.removeEventListener('singplane-clear-secrets', invalidate)
-    window.removeEventListener('singplane-session-ended', invalidate)
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function')
+      document.removeEventListener('visibilitychange', onVisibility)
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('pagehide', invalidate)
+      window.removeEventListener('pageshow', onRestore)
+      window.removeEventListener('singplane-clear-secrets', invalidate)
+      window.removeEventListener('singplane-session-ended', invalidate)
+    }
   })
   function guard() {
     const started = generation
-    return () => started === generation && !document.hidden
+    return () => started === generation && !(typeof document !== 'undefined' && document.hidden)
   }
   return { invalidate, guard }
 }

@@ -31,7 +31,7 @@ func TestTelegramDeliveryAndDebounce(t *testing.T) {
 	if err := n.TestTelegram(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got := <-messages; got != "SingPlane test notification" {
+	if got := <-messages; got != "SingPlane · 测试通知" {
 		t.Fatal(got)
 	}
 	n.Notify(service.Alert{Key: "test-key", Message: "quota"})
@@ -46,7 +46,7 @@ func TestTelegramDeliveryAndDebounce(t *testing.T) {
 			t.Fatal("missing notification")
 		}
 	}
-	if !got["quota"] || !got["other quota"] {
+	if !got["SingPlane · quota"] || !got["SingPlane · other quota"] {
 		t.Fatal(got)
 	}
 }

@@ -28,17 +28,24 @@ type Report struct {
 		Alive       bool   `json:"core_alive"`
 		CoreVersion string `json:"core_version,omitempty"`
 		Arch        string `json:"arch,omitempty"`
+		TCPConns    int64  `json:"tcp_conns,omitempty"`
+		UDPConns    int64  `json:"udp_conns,omitempty"`
 	} `json:"sys_stats"`
-	Traffic []Traffic `json:"traffic"`
+	Traffic       []Traffic            `json:"traffic"`
+	ProbeResults  BoundedProbeResults  `json:"probe_results,omitempty"`
+	ActiveClients BoundedActiveClients `json:"active_clients,omitempty"`
 }
 type Reply struct {
-	ReportAcknowledged *bool       `json:"report_acknowledged,omitempty"`
-	OK                 bool        `json:"ok"`
-	Time               int64       `json:"server_time"`
-	NeedSync           bool        `json:"need_sync"`
-	Hash               string      `json:"config_hash"`
-	State              *State      `json:"desired_state,omitempty"`
-	CoreUpdate         *CoreUpdate `json:"core_update,omitempty"`
+	ReportAcknowledged *bool        `json:"report_acknowledged,omitempty"`
+	OK                 bool         `json:"ok"`
+	Time               int64        `json:"server_time"`
+	NeedSync           bool         `json:"need_sync"`
+	Hash               string       `json:"config_hash"`
+	State              *State       `json:"desired_state,omitempty"`
+	CoreUpdate         *CoreUpdate  `json:"core_update,omitempty"`
+	AgentUpdate        *AgentUpdate `json:"agent_update,omitempty"`
+	ProbeRequestedAt   int64        `json:"probe_requested_at,omitempty"`
+	ProbeConfig        *ProbeConfig `json:"probe_config,omitempty"`
 }
 type Alert struct{ Key, Message string }
 
@@ -57,6 +64,12 @@ func NodeID(ctx context.Context, q db.Querier, token string) (int64, error) {
 		return 0, ErrNodeToken
 	}
 	return node, err
+}
+
+const maxConnectionCount = 10_000_000
+
+func clampConnectionCount(n int64) int64 {
+	return min(max(n, 0), maxConnectionCount)
 }
 
 func (b Billing) Sync(ctx context.Context, token string, r Report, now time.Time) (Reply, error) {
@@ -106,27 +119,52 @@ func (b Billing) Sync(ctx context.Context, token string, r Report, now time.Time
 				charges = append(charges, c)
 			}
 		}
+		billedUsers := map[int64]bool{}
 		for _, c := range charges {
 			if err = c.apply(ctx, tx, node, now, &alerts); err != nil {
 				return reply, err
 			}
+			billedUsers[c.user] = true
+		}
+		for uid := range billedUsers {
+			if spikeAlert, err := CheckHourlyTrafficSpike(ctx, tx, uid, now); err != nil {
+				log.Printf("hourly traffic spike check for user %d: %v", uid, err)
+			} else if spikeAlert != nil {
+				alerts = append(alerts, *spikeAlert)
+			}
 		}
 	}
-	var arch, desiredVersion, status string
-	err = tx.QueryRowContext(ctx, `UPDATE nodes SET current_config_hash=?,agent_version=?,last_seen_at=?,last_error=?,last_mem_rss_kb=?,core_alive=?,
+	var arch, desiredVersion, desiredAgentVersion, status string
+	var probeRequestedAt int64
+	err = tx.QueryRowContext(ctx, `UPDATE nodes SET current_config_hash=?,agent_version=?,last_seen_at=?,last_error=?,last_mem_rss_kb=?,last_tcp_conns=?,last_udp_conns=?,core_alive=?,
 		core_version=coalesce(nullif(?,''), core_version),
 		arch=CASE WHEN ? IN ('amd64','arm64') THEN ? ELSE arch END
-		WHERE id=? RETURNING arch,desired_core_version,status`,
-		r.Hash, r.Version, now.Unix(), r.Error, r.Stats.Memory, r.Stats.Alive,
-		r.Stats.CoreVersion, r.Stats.Arch, r.Stats.Arch, node).Scan(&arch, &desiredVersion, &status)
+		WHERE id=? RETURNING arch,desired_core_version,desired_agent_version,status,probe_requested_at`,
+		r.Hash, r.Version, now.Unix(), r.Error, r.Stats.Memory, clampConnectionCount(r.Stats.TCPConns), clampConnectionCount(r.Stats.UDPConns), r.Stats.Alive,
+		r.Stats.CoreVersion, r.Stats.Arch, r.Stats.Arch, node).Scan(&arch, &desiredVersion, &desiredAgentVersion, &status, &probeRequestedAt)
 	if err != nil {
 		return reply, err
+	}
+	if len(r.ProbeResults) > 0 {
+		if err = SaveNodeProbes(ctx, tx, node, r.ProbeResults, now.Unix()); err != nil {
+			return reply, err
+		}
 	}
 	state, hash, err := Config(ctx, tx, node, now.Unix())
 	if err != nil {
 		return reply, err
 	}
-	reply = Reply{OK: true, Time: now.Unix(), Hash: hash, NeedSync: r.Hash != hash}
+	if state.SecurityPolicy.TrackActiveIPs && len(r.ActiveClients) > 0 {
+		if shareAlerts, err := SaveActiveClients(ctx, tx, node, r.ActiveClients, now.Unix()); err != nil {
+			return reply, err
+		} else {
+			alerts = append(alerts, shareAlerts...)
+		}
+	}
+	reply = Reply{OK: true, Time: now.Unix(), Hash: hash, NeedSync: r.Hash != hash, ProbeRequestedAt: probeRequestedAt}
+	if probeCfg, err := CurrentProbeConfig(ctx, tx); err == nil {
+		reply.ProbeConfig = probeCfg
+	}
 	if r.LookupReportID != "" {
 		var acknowledged bool
 		if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM agent_reports WHERE node_id=? AND report_id=?)", node, r.LookupReportID).Scan(&acknowledged); err != nil {
@@ -139,6 +177,12 @@ func (b Billing) Sync(ctx context.Context, token string, r Report, now time.Time
 	}
 	if r.Stats.CoreVersion != "" && status != "disabled" {
 		reply.CoreUpdate, err = coreUpdateFor(ctx, tx, r.Stats.CoreVersion, desiredVersion, arch)
+		if err != nil {
+			return Reply{}, err
+		}
+	}
+	if r.Version != "" && status != "disabled" {
+		reply.AgentUpdate, err = OfferAgentUpdate(ctx, tx, arch, r.Version, desiredAgentVersion)
 		if err != nil {
 			return Reply{}, err
 		}
@@ -208,10 +252,10 @@ func (t trafficCharge) apply(ctx context.Context, tx *sql.Tx, node int64, now ti
 	if limit > 0 {
 		pct := 100 * float64(used) / float64(limit)
 		if pct >= 80 && !sent80 {
-			*alerts = append(*alerts, Alert{"user80/" + t.UID, fmt.Sprintf("User %s reached 80%% of their quota", t.UID)})
+			*alerts = append(*alerts, Alert{"user80/" + t.UID, fmt.Sprintf("流量提醒：用户 %s 已使用 80%% 流量配额", t.UID)})
 		}
 		if pct >= 100 && !sent100 {
-			*alerts = append(*alerts, Alert{"user100/" + t.UID, fmt.Sprintf("User %s reached their quota", t.UID)})
+			*alerts = append(*alerts, Alert{"user100/" + t.UID, fmt.Sprintf("流量耗尽：用户 %s 已达到 100%% 流量上限", t.UID)})
 		}
 		if pct >= 80 {
 			_, err = tx.ExecContext(ctx, `UPDATE users SET alert_80_sent=1,alert_100_sent=max(alert_100_sent,?),status=CASE WHEN ? AND status='active' THEN 'exceeded' ELSE status END WHERE id=?`, pct >= 100, pct >= 100, t.user)
@@ -252,10 +296,10 @@ func creditNode(ctx context.Context, tx *sql.Tx, node, raw int64, alerts *[]Aler
 	}
 	pct := 100 * float64(used) / float64(limit)
 	if pct >= 80 && !sent80 {
-		*alerts = append(*alerts, Alert{"node80/" + code, fmt.Sprintf("Node %s reached 80%% of its quota", code)})
+		*alerts = append(*alerts, Alert{"node80/" + code, fmt.Sprintf("节点流量提醒：节点 %s 已使用 80%% 月流量配额", code)})
 	}
 	if pct >= threshold && !sentPause {
-		*alerts = append(*alerts, Alert{"pause/" + code, fmt.Sprintf("Node %s reached its %.1f%% pause threshold", code, threshold)})
+		*alerts = append(*alerts, Alert{"pause/" + code, fmt.Sprintf("节点自动暂停：节点 %s 已达 %.1f%% 暂停阈值", code, threshold)})
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE nodes SET alert_80_sent=max(alert_80_sent,?),alert_98_sent=max(alert_98_sent,?),status=CASE WHEN ? AND status='active' THEN 'paused_quota' ELSE status END WHERE id=?`, pct >= 80, pct >= threshold, pct >= threshold, node)
 	return err

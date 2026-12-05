@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -180,12 +182,6 @@ func ParseMRSYAML(raw string) (MRSConfig, []string, error) {
 		} else if g.Type == "url-test" || len(c.ProxyGroups) == 0 {
 			g.Category = "base"
 		}
-		if g.Proxies == nil {
-			g.Proxies = []string{}
-		}
-		if g.Use == nil {
-			g.Use = []string{}
-		}
 		c.ProxyGroups = append(c.ProxyGroups, g)
 	}
 	for _, line := range w.Rules {
@@ -245,6 +241,7 @@ func ParseMRSYAML(raw string) (MRSConfig, []string, error) {
 	if len(w.Sniffer.Sniff) > 0 {
 		warnings = append(warnings, "The editor uses its default sniff protocol settings")
 	}
+	c.normalizeArrays()
 	return c, warnings, nil
 }
 
@@ -388,22 +385,57 @@ func ParseClashTemplate(raw string) (map[string]any, error) {
 	return doc, err
 }
 
-func validateProviders(proxy []MRSProxyProvider, rules []MRSRuleProvider) error {
-	check := func(name, raw string) error {
-		u, err := url.Parse(raw)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" {
-			return fmt.Errorf("provider %q requires an HTTPS URL", name)
+func validateClientHTTPSURL(raw string, allowEmpty bool) error {
+	if raw == "" {
+		if allowEmpty {
+			return nil
 		}
-		return nil
+		return errors.New("requires an HTTPS URL")
 	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+		return errors.New("requires an HTTPS URL")
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return errors.New("invalid URL port")
+		}
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || host == "metadata.google.internal" {
+		return errors.New("cannot target localhost or metadata hosts")
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return errors.New("cannot target private, loopback or link-local IP addresses")
+		}
+	}
+	return nil
+}
+
+func validateProviders(proxy []MRSProxyProvider, rules []MRSRuleProvider) error {
 	for _, p := range proxy {
-		if err := check(p.Name, p.URL); err != nil {
-			return err
+		if err := validateClientHTTPSURL(p.URL, false); err != nil {
+			return fmt.Errorf("provider %q %w", p.Name, err)
+		}
+		if err := validateClientHTTPSURL(p.HealthCheckURL, true); err != nil {
+			return fmt.Errorf("provider %q health_check_url %w", p.Name, err)
 		}
 	}
 	for _, p := range rules {
-		if err := check(p.Name, p.URL); err != nil {
-			return err
+		if err := validateClientHTTPSURL(p.URL, false); err != nil {
+			return fmt.Errorf("rule provider %q %w", p.Name, err)
+		}
+	}
+	return nil
+}
+
+func validateGroupURLs(groups []MRSProxyGroup) error {
+	for _, g := range groups {
+		if err := validateClientHTTPSURL(g.URL, true); err != nil {
+			return fmt.Errorf("proxy group %q url %w", g.Name, err)
 		}
 	}
 	return nil
@@ -411,8 +443,11 @@ func validateProviders(proxy []MRSProxyProvider, rules []MRSRuleProvider) error 
 
 func (r MRSPreviewRequest) validateDrafts() error {
 	var budget yamlBudget
-	check := func(p []MRSProxyProvider, rules []MRSRuleProvider, custom []MRSCustomProxy) error {
+	check := func(p []MRSProxyProvider, rules []MRSRuleProvider, custom []MRSCustomProxy, groups []MRSProxyGroup) error {
 		if err := validateProviders(p, rules); err != nil {
+			return err
+		}
+		if err := validateGroupURLs(groups); err != nil {
 			return err
 		}
 		for _, proxy := range custom {
@@ -437,7 +472,7 @@ func (r MRSPreviewRequest) validateDrafts() error {
 		if err := o.checkLimits(); err != nil {
 			return err
 		}
-		if err := check(o.ProxyProviders, o.ExtraRuleProviders, o.CustomProxies); err != nil {
+		if err := check(o.ProxyProviders, o.ExtraRuleProviders, o.CustomProxies, o.ExtraGroups); err != nil {
 			return err
 		}
 		configs = append(configs, o.CustomConfig)
@@ -447,7 +482,16 @@ func (r MRSPreviewRequest) validateDrafts() error {
 			if err := c.checkLimits(); err != nil {
 				return err
 			}
-			if err := check(c.ProxyProviders, c.RuleProviders, c.CustomProxies); err != nil {
+			if err := validateClientHTTPSURL(c.BuiltinProvider.HealthCheckURL, true); err != nil {
+				return fmt.Errorf("builtin provider health_check_url %w", err)
+			}
+			if err := validateClientHTTPSURL(c.Basic.GeoxMMDB, true); err != nil {
+				return fmt.Errorf("geox_mmdb %w", err)
+			}
+			if err := validateClientHTTPSURL(c.Basic.GeoxGeosite, true); err != nil {
+				return fmt.Errorf("geox_geosite %w", err)
+			}
+			if err := check(c.ProxyProviders, c.RuleProviders, c.CustomProxies, c.ProxyGroups); err != nil {
 				return err
 			}
 		}
@@ -481,7 +525,10 @@ func redactProxy(v any) {
 }
 func sensitiveProxyKey(k string) bool {
 	switch strings.ToLower(k) {
-	case "password", "obfs-password", "uuid", "private-key", "psk", "token", "auth", "authorization", "proxy-authorization", "x-api-key", "cookie":
+	case "password", "obfs-password", "uuid", "private-key", "private-key-passphrase",
+		"psk", "pre-shared-key", "auth-str", "auth_str", "shadow-tls-password", "restls-password",
+		"token", "access-token", "auth", "authorization", "proxy-authorization",
+		"x-api-key", "api-key", "secret", "client-secret", "cookie":
 		return true
 	}
 	return false
@@ -494,11 +541,55 @@ func previewURL(raw string, redact bool) string {
 	return raw
 }
 
+func redactSensitiveURL(raw string, redact bool) string {
+	if !redact || raw == "" {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.RawQuery != "" {
+		return "<REDACTED>"
+	}
+	return raw
+}
+
+func redactSensitiveDNS(servers []string, redact bool) []string {
+	if !redact || len(servers) == 0 {
+		return servers
+	}
+	out := make([]string, len(servers))
+	for i, s := range servers {
+		out[i] = redactSensitiveURL(s, true)
+	}
+	return out
+}
+
 func mrsDocument(c MRSConfig, providerURL string, redact bool) (map[string]any, error) {
+	if err := validateProviders(c.ProxyProviders, c.RuleProviders); err != nil {
+		return nil, err
+	}
+	if err := validateGroupURLs(c.ProxyGroups); err != nil {
+		return nil, err
+	}
+	if err := validateClientHTTPSURL(c.BuiltinProvider.HealthCheckURL, true); err != nil {
+		return nil, fmt.Errorf("builtin provider health_check_url %w", err)
+	}
+	if err := validateClientHTTPSURL(c.Basic.GeoxMMDB, true); err != nil {
+		return nil, fmt.Errorf("geox_mmdb %w", err)
+	}
+	if err := validateClientHTTPSURL(c.Basic.GeoxGeosite, true); err != nil {
+		return nil, fmt.Errorf("geox_geosite %w", err)
+	}
 	b := c.Basic
-	w := yamlMRS{MRSBasicConfig: b, Mode: "rule", Geo: yamlGeo{b.GeoxMMDB, b.GeoxGeosite}, NTP: yamlNTP{b.NTPEnable, b.NTPServer, b.NTPPort, b.NTPInterval},
+	dnsCfg := c.DNS
+	if redact {
+		dnsCfg.DefaultNameserver = redactSensitiveDNS(dnsCfg.DefaultNameserver, true)
+		dnsCfg.ProxyServerNameserver = redactSensitiveDNS(dnsCfg.ProxyServerNameserver, true)
+		dnsCfg.Nameserver = redactSensitiveDNS(dnsCfg.Nameserver, true)
+		dnsCfg.DirectNameserver = redactSensitiveDNS(dnsCfg.DirectNameserver, true)
+	}
+	w := yamlMRS{MRSBasicConfig: b, Mode: "rule", Geo: yamlGeo{redactSensitiveURL(b.GeoxMMDB, redact), redactSensitiveURL(b.GeoxGeosite, redact)}, NTP: yamlNTP{b.NTPEnable, b.NTPServer, b.NTPPort, b.NTPInterval},
 		Profile: yamlProfile{b.StoreSelected, b.StoreFakeIP}, Sniffer: yamlSniffer{Enable: b.SnifferEnable, Skip: b.SnifferSkipDomains},
-		DNS: yamlDNS{c.DNS, map[string]any{}}, Hosts: map[string]any{}, Providers: map[string]yamlProvider{}, RuleProviders: map[string]yamlRuleProvider{}}
+		DNS: yamlDNS{dnsCfg, map[string]any{}}, Hosts: map[string]any{}, Providers: map[string]yamlProvider{}, RuleProviders: map[string]yamlRuleProvider{}}
 	if b.SnifferEnable {
 		w.Sniffer.Sniff = map[string]any{"HTTP": map[string]any{"ports": []any{80, "8080-8880"}}, "TLS": map[string]any{"ports": []int{443, 8443}}, "QUIC": map[string]any{"ports": []int{443, 8443}}}
 	}
@@ -506,7 +597,7 @@ func mrsDocument(c MRSConfig, providerURL string, redact bool) (map[string]any, 
 		w.Hosts[entry.Domain] = entry.Value
 	}
 	for _, entry := range c.DNS.NameserverPolicy {
-		w.DNS.Policy[entry.Key] = entry.Servers
+		w.DNS.Policy[entry.Key] = redactSensitiveDNS(entry.Servers, redact)
 	}
 	for _, p := range c.ProxyProviders {
 		if p.Enabled {
@@ -542,6 +633,11 @@ func mrsDocument(c MRSConfig, providerURL string, redact bool) (map[string]any, 
 		w.Proxies = append(w.Proxies, proxy)
 	}
 	disabled := map[string]bool{}
+	for _, p := range c.CustomProxies {
+		if !p.Enabled {
+			disabled[p.Name] = true
+		}
+	}
 	for _, g := range c.ProxyGroups {
 		if !g.Enabled {
 			disabled[g.Name] = true
@@ -551,6 +647,7 @@ func mrsDocument(c MRSConfig, providerURL string, redact bool) (map[string]any, 
 		if !g.Enabled {
 			continue
 		}
+		g.URL = redactSensitiveURL(g.URL, redact)
 		members := []string{}
 		for _, n := range g.Proxies {
 			if !disabled[n] {

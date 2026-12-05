@@ -35,7 +35,7 @@ mkdir -p downloads
 编辑 `.env`，将下列赋值与现有同名项合并。设置 `SINGPLANE_ADMIN_CIDRS` 为获准访问**双门户**的客户端或 VPN 出口网段，以 Caddy 实际看到的直连来源为准。若多个客户端共用一个网关，请在网关处也限制访问。将两个域名解析到入口，并确保公网 TCP 80、443 可供 Caddy 完成证书验证。保留 Caddy 的证书数据卷。
 
 ```dotenv
-SINGPLANE_VERSION=1.0.0
+SINGPLANE_VERSION=1.1.0
 SINGPLANE_PUBLIC_DOMAIN=sub.example.com
 SINGPLANE_ADMIN_DOMAIN=dash.example.com
 SINGPLANE_RP_ID=dash.example.com
@@ -122,6 +122,12 @@ SINGPLANE_RP_ID=localhost SINGPLANE_RP_ORIGINS=http://localhost:3002 \
 6. **配置线路与成员。** 添加一个入站端点，关联落地节点，填写实际服务地址、端口和协议参数，启用端点并勾选允许的套餐。在用户管理中创建成员，选择匹配套餐、流量额度与有效期，私下交付账号与限时初始口令。
 7. **验收订阅。** 成员从私有域的 `/` 首次登录并绑定自己的 Passkey。在门户取得普通订阅或 MRS 地址，在客户端刷新配置和内置节点源，确认显示授权端点。产生少量测试流量，再查控制台的线路用量。[MRS 订阅指南](MRS_GUIDE.md)
 
+## 配置托管中转、主动防御与巡检
+
+- **托管中转** · 在中转画布的端点向导中选择中转与落地节点，启用 sing-box 原生转发，填写中转监听端口及中转机可达的落地地址、端口。在“端口放行预览”中核对协议（TCP 或 UDP），按清单在相应主机放行入站端口。若经过 NAT，按清单设置外网端口到本机端口的映射。保存端点后等待节点同步，再从客户端测试线路。
+- **主动防御与告警** · 在系统设置的“节点出站防护与主动风控”勾选“观测节点活跃源 IP 与并发设备”，按需选择出站拦截项，并设置并发检测窗口和单用户活跃网段上限。在“Telegram 通知”填写 Bot Token、Chat ID，启用并保存后发送测试消息。中文安全告警可与 `/admin` 安全视图中的事件、活跃设备及封禁记录对照。
+- **解锁巡检** · 在系统设置的“AI 与流媒体解锁巡检”启用全网巡检，默认间隔为 360 分钟（6 小时）。保存后的间隔和超时设置会随下一次节点心跳下发。需要立即复核某个节点时，可手动触发探测，再检查矩阵中的服务状态及检测时间。
+
 ## 日常升级、备份与回滚
 
 **升级前。** 记下当前发行标签、环境变量和镜像标识，在“备份与快照”创建 `full` 快照并加密导出。需要保留历史流量、可用性和 Passkey 时，还应使用 SQLite 在线备份，或停服后备份整个数据目录，并单独保存服务配置。运行中只复制主数据库文件可能遗漏 WAL 中已提交的事务。
@@ -130,8 +136,8 @@ SINGPLANE_RP_ID=localhost SINGPLANE_RP_ORIGINS=http://localhost:3002 \
 | --- | --- |
 | 脚本升级与回滚 | 从目标发行目录运行 `sudo sh ./install-server.sh --upgrade --binary ./singplane-server-linux-amd64`（按主机替换架构）。脚本备份旧二进制，重启或健康检查失败时自动回滚。若上线后需主动退回，先核对旧版与现有数据库的兼容性，再用旧发行的二进制与原始清单执行相同升级命令。有不兼容迁移时，停服并一并恢复升级前的数据库和程序。卸载使用 `--uninstall`，默认保留配置和数据。 |
 | Docker 镜像升级 | 在同一 Compose 项目更新到目标标签的源码及配置，同步 `.env` 的 `SINGPLANE_VERSION`，运行 `dc up -d --build`。查看 `dc ps`，用 `dc exec singplane singplane-server --version` 核对镜像里的实际版本。回滚时取回前一标签的源码与设置，在同一项目重建并保留原数据卷。 |
-| 更新 Agent | 发布新 Agent 与对应清单，保留每台节点的原配置、状态目录和令牌。逐节点重新运行经校验的安装脚本，可用 `--skip-singbox` 只更新 Agent。确认控制台收到新版本心跳后继续。 |
-| sing-box OTA | 将带 `with_v2ray_api` 的内核放在与 Agent 面板 URL 同源的 `/downloads/`。节点预先配置 `ota_public_key`。发布方为每个架构提供对应版本、SHA-256 和 Ed25519 签名，通过管理升级接口提交。先在单个节点推送，核对内核版本、配置检查、健康和用量后再推送全网。签名或校验失败时查看节点错误，保留旧内核运行。 |
+| Agent 自升级 | 在支持自升级的节点上预置 `ota_public_key`。在与面板同源的下载目录，将校验过的安装文件另存为 `singplane-agent-<版本>-linux-<架构>`（版本不含 `v`）。例如 AMD64 版 1.1.0 在该目录执行 `cp singplane-agent-linux-amd64 singplane-agent-1.1.0-linux-amd64`。保留各节点仍需下载的版本，在控制面登记 SHA-256 及以 `singplane-agent-ota-v1` 为签名域的 Ed25519 签名。向单个节点下发目标版本，确认新版本心跳后再扩大范围。旧 Agent 可重新运行经校验的安装脚本，以 `--skip-singbox` 仅更新 Agent。 |
+| sing-box 内核 OTA | 将带 `with_v2ray_api` 的内核放在与 Agent 面板 URL 同源的 `/downloads/`。节点预先配置 `ota_public_key`。发布方为每个架构提供对应版本、SHA-256 和以 `singplane-ota-v1` 为签名域的 Ed25519 签名，通过管理升级接口提交。先在单个节点推送，核对内核版本、配置检查、健康和用量后再推送全网。签名或校验失败时查看节点错误，保留旧内核运行。 |
 
 **异机恢复。** 在“备份与快照”选择 `mrs` 或 `full` 范围。使用强口令导出 `.enc.json`，文件和口令分开保存。普通 `.json.gz` 只做压缩，全量文件含节点和订阅凭据。先在新机器按相同 RP 设置部署并注册本机管理员 Passkey，再上传备份、输入口令，检查范围、摘要与记录数后确认恢复。服务会先创建 `auto_pre_restore` 安全快照，按 UID 对齐成员，并保护目标机已绑定的 Passkey。配置快照不含凭据表、小时流量或可用性历史。迁到空数据库后，为成员重新签发注册口令。核对域名、证书、下载源和首个节点同步后再切换入口。[快照与恢复语义](ARCHITECTURE.md)
 

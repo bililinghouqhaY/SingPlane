@@ -5,7 +5,8 @@ import type { AnalyticsRange } from '../types'
 export const rangeLabels: Record<AnalyticsRange, string> = {
   '24h': '近 24 小时', '7d': '近 7 天', '30d': '近 30 天',
 }
-export const protocolName = (protocol: string) => protocol === 'hysteria2' ? 'HY2' : 'VLESS'
+export const protocolName = (protocol: string) =>
+  protocol === 'anytls' ? 'AnyTLS' : protocol === 'hysteria2' ? 'HY2' : 'VLESS'
 export const share = (value: number) => Number(value.toFixed(1)) + '%'
 export const endpointName = (name: string) => name.replace(/^[\u{1F1E6}-\u{1F1FF}]{2}\s*/u, '') || name
 export function bucketLabel(timestamp: number, range: AnalyticsRange) {

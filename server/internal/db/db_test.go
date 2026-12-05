@@ -36,7 +36,7 @@ func TestLegacyNodeMigration(t *testing.T) {
 		ALTER TABLE nodes DROP COLUMN core_version;
 		ALTER TABLE nodes DROP COLUMN desired_core_version;
 		ALTER TABLE nodes DROP COLUMN sort_order;
-		INSERT INTO nodes(code,name,node_token,traffic_used_bytes) VALUES('de2','Germany','existing',123);
+		INSERT INTO nodes(code,name,node_token,traffic_used_bytes) VALUES('edge-b','Germany','existing',123);
 		DELETE FROM system_settings WHERE key LIKE 'singbox_%';`)
 	if err != nil {
 		t.Fatal(err)
@@ -108,6 +108,58 @@ func TestLegacyNodeMigration(t *testing.T) {
 	}
 }
 
+func TestLegacyManagedRelayMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-relay.db")
+	d, err := db.Open(path, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = d.Exec(`ALTER TABLE endpoints DROP COLUMN relay_managed;
+		ALTER TABLE endpoints DROP COLUMN relay_listen_port;
+		ALTER TABLE endpoints DROP COLUMN relay_target_host;
+		ALTER TABLE endpoints DROP COLUMN relay_target_port;
+		INSERT INTO nodes(id,code,name,node_token) VALUES(7,'landing','Landing','a'),(8,'relay','Relay','b');
+		INSERT INTO users(id,uid,username,sub_token,proxy_uuid,hy2_password) VALUES(2,'u','user','sub','uuid','pw');
+		INSERT INTO endpoints(id,name,protocol,physical_node_id,relay_node_id,inbound_tag,listen_port,client_host,client_port)
+		VALUES(23,'existing','vless',7,8,'in',443,'relay.example',9443);
+		INSERT INTO traffic_hourly(hour_ts,user_id,endpoint_id,up_bytes,down_bytes) VALUES(3600,2,23,33,44)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for pass := 0; pass < 2; pass++ {
+		d, err := db.Open(path, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var managed, listenPort, targetPort int
+		var host string
+		err = d.QueryRow(`SELECT relay_managed,relay_listen_port,relay_target_host,relay_target_port
+			FROM endpoints e JOIN traffic_hourly t ON t.endpoint_id=e.id
+			WHERE e.id=23 AND e.name='existing' AND physical_node_id=7 AND relay_node_id=8
+			AND client_port=9443 AND t.up_bytes=33 AND t.down_bytes=44`).Scan(&managed, &listenPort, &host, &targetPort)
+		if err != nil || managed != pass || (pass == 0 && (listenPort != 0 || host != "" || targetPort != 0)) ||
+			(pass == 1 && (listenPort != 8444 || host != "landing.example" || targetPort != 8443)) {
+			t.Fatalf("pass %d: managed=%d listen=%d host=%q target=%d err=%v", pass, managed, listenPort, host, targetPort, err)
+		}
+		if pass == 0 {
+			for _, stmt := range []string{"UPDATE endpoints SET relay_managed=2", "UPDATE endpoints SET relay_target_port=65536", "UPDATE endpoints SET relay_listen_port=-1", "UPDATE endpoints SET relay_listen_port=65536"} {
+				if _, err := d.Exec(stmt); err == nil {
+					t.Fatalf("missing constraint: %s", stmt)
+				}
+			}
+			if _, err := d.Exec("UPDATE endpoints SET relay_managed=1, relay_listen_port=8444, relay_target_host='landing.example', relay_target_port=8443"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := d.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestRepairSharedMRSTokens(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "partial.db")
 	d, err := db.Open(path, io.Discard)
@@ -116,7 +168,7 @@ func TestRepairSharedMRSTokens(t *testing.T) {
 	}
 	_, err = d.Exec(`INSERT INTO users(uid,username,sub_token,mrs_token,proxy_uuid,hy2_password) VALUES
 		('a','A','sub-a','sub-a','a','a'),('b','B','sub-b','','b','b'),('c','C','sub-c','stable','c','c');
-		UPDATE system_settings SET value='(?i)德国-2|DE2' WHERE key='panel_node_filter'`)
+		UPDATE system_settings SET value='(?i)my-custom-filter' WHERE key='panel_node_filter'`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,8 +188,8 @@ func TestRepairSharedMRSTokens(t *testing.T) {
 		t.Fatal("duplicate MRS credential accepted")
 	}
 	var filter string
-	if err := d.QueryRow("SELECT value FROM system_settings WHERE key='panel_node_filter'").Scan(&filter); err != nil || filter != "(?i)panel|control|edge-1" {
-		t.Fatal("panel filter migration", filter, err)
+	if err := d.QueryRow("SELECT value FROM system_settings WHERE key='panel_node_filter'").Scan(&filter); err != nil || filter != "(?i)my-custom-filter" {
+		t.Fatal("custom panel filter changed during migration", filter, err)
 	}
 }
 
@@ -162,7 +214,7 @@ func TestSchemaPragmasAndFirstBoot(t *testing.T) {
 		t.Fatal("connection pool")
 	}
 	var count int
-	if err = d.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&count); err != nil || count != 13 {
+	if err = d.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&count); err != nil || count != 19 {
 		t.Fatal(count, err)
 	}
 	secretPath := filepath.Join(filepath.Dir(path), ".initial_recovery_token")

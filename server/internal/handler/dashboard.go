@@ -13,6 +13,8 @@ const dashboardSummary = `SELECT
  (SELECT count(*) FROM nodes) AS total_nodes,
  (SELECT count(*) FROM nodes WHERE last_seen_at>=?1-180) AS online_nodes,
  (SELECT count(*) FROM nodes WHERE status='paused_quota') AS paused_nodes,
+ (SELECT coalesce(sum(min(max(last_tcp_conns,0),10000000)),0) FROM nodes WHERE last_seen_at>=?1-180) AS total_tcp_conns,
+ (SELECT coalesce(sum(min(max(last_udp_conns,0),10000000)),0) FROM nodes WHERE last_seen_at>=?1-180) AS total_udp_conns,
  (SELECT count(*) FROM endpoints) AS total_endpoints,
  (SELECT coalesce(sum(up_bytes+down_bytes),0) FROM traffic_hourly WHERE hour_ts>=unixepoch(?1,'unixepoch','start of day') AND hour_ts<?3) AS traffic_today_bytes,
  (SELECT coalesce(sum(up_bytes+down_bytes),0) FROM traffic_hourly WHERE hour_ts>=unixepoch(?1,'unixepoch','start of month') AND hour_ts<?3) AS traffic_month_bytes,

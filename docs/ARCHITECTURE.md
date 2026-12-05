@@ -16,7 +16,7 @@ SingPlane 将管理状态集中在一个 Go 进程和一个 SQLite 数据库中�
 
 1. Agent 从本机统计接口取回流量增量，以节点令牌认证，提交 `report_id`、当前配置哈希、内核健康状态和流量批次。
 2. 控制面使用报告 ID 去重，并按成员和端点更新小时流量。即使上一次响应丢失，重传同一批次也只计量一次。
-3. 控制面用配置哈希判断是否返回 `desired_state`，并在有可用升级时返回内核更新描述。Agent 在本机校验配置或升级包，再激活变更。默认同步间隔为 60 秒。
+3. 控制面用配置哈希判断是否返回 `desired_state`，随心跳下发解锁巡检设置，并可分别返回内核或 Agent 的更新描述。Agent 在本机校验配置或升级包，再激活变更。默认同步间隔为 60 秒。
 4. 可用性采样按小时记录在线与失败次数，门户据此展示 60 小时／30 天窗口。健康判定结合最近心跳、内核存活和 Agent 错误状态。经中转的线路还会结合两端节点的采样估算可用性。
 
 ## SQLite 数据关系
@@ -76,6 +76,18 @@ erDiagram
 
 在示例部署中，Go 监听回环地址。公开主机 `sub.example.com` 对 `/admin` 和认证 API 返回 404，私有监听器 `dash.example.com` 承载双门户。配置 WebAuthn 时使用浏览器实际访问的 RP ID 和 Origin。
 
+### 订阅、节点与安全服务
+
+下表中的管理路径均以 `/api/v1/admin` 为前缀，要求管理员会话。节点通过既有的同步接口接收指令和上报结果。
+
+| 子系统 | 数据与职责 | 管理路径（相对前缀） |
+| --- | --- | --- |
+| 订阅渲染与访问审计 | `sub_formats` 按普通订阅的 `format` 生成 Mihomo YAML、sing-box JSON、URI 或 Base64 列表。`/mrs/{mrs_token}` 单独渲染 MRS。`sub_audit` 按成员记录订阅类型、格式、客户端及脱敏来源。 | `GET /sub-audit`、`GET /users/{id}/sub-audit` |
+| 端点与中转 | 控制面为落地节点生成 AnyTLS 等协议的入站配置。`relay` 校验中转目标，托管模式将 TCP 或 UDP 转发写入中转节点的 sing-box 配置。端点卡片排序单独保存。 | `POST /endpoints/reorder` |
+| 主动防御 | Agent 采集 TCP/UDP 套接字数量，Rust `activity.rs` 从 sing-box 连接日志提取成员、端点与脱敏来源。`active_clients` 按时间窗口统计活跃网段，`security_policy` 读取风控策略，`security_defense` 记录安全事件并处理封禁。 | `GET /security/overview`、`GET /security/active-devices`、`GET`／`POST /security/bans`、`DELETE /security/bans/{id}` |
+| 解锁探测 | Rust `probe.rs` 从节点出口探测流媒体与 AI 服务。控制面的 `probe` 模块保存各节点最近的探测结果，并通过心跳分发巡检周期或手动探测请求。 | `GET /probes`、`POST /probes/run-all`、`POST /nodes/{id}/probe` |
+| Agent 自升级 | `agent_update` 按节点架构和目标版本提供更新描述。Rust `agent_ota.rs` 校验签名、摘要及候选程序的版本后替换可执行文件。 | `GET /agent-releases`、`POST /nodes/{id}/upgrade-agent` |
+
 ## 快照与恢复语义
 
 **快照范围。** `mrs` 包含相关全局设置和按成员 UID 关联的覆写。扩大到 `full` 时另含节点、端点、用户、内核发布记录及系统设置。两者均为配置备份。小时流量历史、可用性采样和 WebAuthn 凭据表仅保存在本机数据库中。
@@ -88,7 +100,7 @@ erDiagram
 
 - **会话与写操作** · HTTPS 使用 `__Host-` 前缀 Cookie，并启用 `HttpOnly`、`Secure` 和 `SameSite=Strict`。携带会话的写请求校验 Origin 或 Referer。MRS 编辑传入 `expected_updated_at`，版本冲突返回 HTTP 409。
 - **输入与预览** · 服务端对请求体和 YAML 展开预算设限。MRS 预览复用发布渲染逻辑，遮盖 provider URL、令牌和已识别的代理密钥字段。[YAML 处理](../server/internal/service/mrs_yaml.go)
-- **安装与升级** · Agent 校验更新地址与面板同源，HTTP 客户端禁用重定向。OTA 通过 SHA-256 和配置公钥的 Ed25519 签名校验内核。gRPC 统计服务限制在本地回环接口。[OTA 校验](../agent/src/ota.rs) · [内核管理](../agent/src/singbox.rs)
+- **安装与升级** · Agent 校验更新地址与面板同源，HTTP 客户端禁用重定向。OTA 使用 SHA-256 和预置公钥验证 Ed25519 签名。Agent 自升级使用签名域 `singplane-agent-ota-v1`，内核升级使用 `singplane-ota-v1`。gRPC 统计服务限制在本地回环接口。[内核 OTA 校验](../agent/src/ota.rs) · [内核管理](../agent/src/singbox.rs)
 - **日志与密钥** · 公开入口关闭访问日志，初始恢复凭据存入私有文件。生产代理或监控采集器应过滤订阅路径、Cookie、Authorization 和带节点令牌的安装命令。
 
 [返回项目首页](../README.md) · [阅读 MRS 订阅指南](MRS_GUIDE.md) · [部署与运维](DEPLOYMENT.md) · [发行流程](RELEASE_PROCESS.md)

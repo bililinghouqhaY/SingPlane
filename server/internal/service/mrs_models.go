@@ -77,6 +77,7 @@ type MRSProxyGroup struct {
 	Name          string   `json:"name" yaml:"name"`
 	Category      string   `json:"category" yaml:"-"`
 	Enabled       bool     `json:"enabled" yaml:"-"`
+	Hidden        *bool    `json:"hidden,omitempty" yaml:"hidden,omitempty"`
 	Type          string   `json:"type" yaml:"type"`
 	Proxies       []string `json:"proxies" yaml:"proxies,omitempty"`
 	IncludeAll    bool     `json:"include_all" yaml:"include-all,omitempty"`
@@ -118,12 +119,17 @@ type MRSConfig struct {
 
 type UserMRSOverride struct {
 	ProxyProviders        []MRSProxyProvider `json:"proxy_providers" yaml:"proxy_providers"`
+	DisabledProviders     []string           `json:"disabled_providers" yaml:"disabled_providers"`
 	CustomProxies         []MRSCustomProxy   `json:"custom_proxies" yaml:"custom_proxies"`
+	DisabledCustomProxies []string           `json:"disabled_custom_proxies" yaml:"disabled_custom_proxies"`
+	CustomProxyOrder      []string           `json:"custom_proxy_order" yaml:"custom_proxy_order"`
 	ExtraGroups           []MRSProxyGroup    `json:"extra_groups" yaml:"extra_groups"`
 	DisabledGroups        []string           `json:"disabled_groups" yaml:"disabled_groups"`
+	GroupOrder            []string           `json:"group_order" yaml:"group_order"`
 	ExtraRules            []MRSRuleItem      `json:"extra_rules" yaml:"extra_rules"`
 	DisabledRules         []string           `json:"disabled_rules" yaml:"disabled_rules"`
 	ExtraRuleProviders    []MRSRuleProvider  `json:"extra_rule_providers" yaml:"extra_rule_providers"`
+	DisabledRuleProviders []string           `json:"disabled_rule_providers" yaml:"disabled_rule_providers"`
 	ExtraFakeIPFilter     []string           `json:"extra_fake_ip_filter" yaml:"extra_fake_ip_filter"`
 	ExtraNameserverPolicy []MRSDnsPolicy     `json:"extra_nameserver_policy" yaml:"extra_nameserver_policy"`
 	ExtraHosts            []MRSHostEntry     `json:"extra_hosts" yaml:"extra_hosts"`

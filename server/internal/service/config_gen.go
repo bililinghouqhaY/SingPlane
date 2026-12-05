@@ -5,15 +5,28 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"singplane/server/internal/db"
+	"slices"
 	"strings"
 )
 
+type RelayForward struct {
+	ListenAddr string `json:"listen_addr"`
+	ListenPort int    `json:"listen_port"`
+	Network    string `json:"network"`
+	Tag        string `json:"tag"`
+	TargetHost string `json:"target_host"`
+	TargetPort int    `json:"target_port"`
+}
+
 type State struct {
-	CoreType    string      `json:"core_type"`
-	Inbounds    []db.Record `json:"inbounds"`
-	LogLevel    string      `json:"log_level"`
-	StatsListen string      `json:"stats_listen"`
+	CoreType       string             `json:"core_type"`
+	Inbounds       []db.Record        `json:"inbounds"`
+	LogLevel       string             `json:"log_level"`
+	Relays         []RelayForward     `json:"relays,omitempty"`
+	SecurityPolicy NodeSecurityPolicy `json:"security_policy"`
+	StatsListen    string             `json:"stats_listen"`
 }
 
 const activeEndpoints = ` FROM endpoints e JOIN nodes p ON p.id=e.physical_node_id LEFT JOIN nodes r ON r.id=e.relay_node_id
@@ -32,6 +45,11 @@ func alpn(s string) []string {
 
 func Config(ctx context.Context, q db.Querier, node, now int64) (State, string, error) {
 	state := State{CoreType: "singbox", StatsListen: "127.0.0.1:10085", LogLevel: "warn", Inbounds: []db.Record{}}
+	secPol, err := CurrentSecurityPolicy(ctx, q)
+	if err != nil {
+		return state, "", err
+	}
+	state.SecurityPolicy = secPol.NodeSecurityPolicy
 	var config, status string
 	if err := q.QueryRowContext(ctx, "SELECT base_config_json,status FROM nodes WHERE id=?", node).Scan(&config, &status); err != nil {
 		return state, "", err
@@ -57,16 +75,31 @@ func Config(ctx context.Context, q db.Querier, node, now int64) (State, string, 
 	if err != nil {
 		return state, "", err
 	}
-	users, err := db.Rows(ctx, q, `SELECT uid,tier,proxy_uuid,hy2_password FROM users WHERE status='active' AND (expire_at=0 OR expire_at>?) ORDER BY uid`, now)
+	users, err := db.Rows(ctx, q, `SELECT uid,tier,proxy_uuid,hy2_password,anytls_password FROM users WHERE status='active' AND (expire_at=0 OR expire_at>?) ORDER BY uid`, now)
 	if err != nil {
 		return state, "", err
 	}
 	for _, e := range endpoints {
+		if e["protocol"] == "anytls" {
+			in, err := BuildAnyTLSInboundRecord(e, users)
+			if err != nil {
+				return state, "", err
+			}
+			if members, _ := in["users"].([]db.Record); len(members) > 0 {
+				state.Inbounds = append(state.Inbounds, in)
+			}
+			continue
+		}
 		in := db.Record{"protocol": e["protocol"], "tag": e["inbound_tag"], "tag_suffix": e["tag_suffix"], "listen": e["listen_addr"], "listen_port": e["listen_port"], "tls_sni": e["tls_sni"]}
 		var keys []string
 		if e["protocol"] == "vless" {
 			in["flow"] = e["vless_flow"]
 			keys = []string{"reality_private_key", "reality_short_id", "reality_handshake_server", "reality_handshake_port"}
+			if rawHandshake, _ := e["reality_handshake_server"].(string); strings.TrimSpace(rawHandshake) != "" {
+				if _, err := NormalizeRealityHandshakeServer(rawHandshake); err != nil {
+					return state, "", err
+				}
+			}
 			if cert, _ := e["tls_cert_pem"].(string); cert != "" {
 				in["tls_cert_pem"] = cert
 			}
@@ -97,6 +130,38 @@ func Config(ctx context.Context, q db.Querier, node, now int64) (State, string, 
 			in["users"] = members
 			state.Inbounds = append(state.Inbounds, in)
 		}
+	}
+	relays, err := db.Rows(ctx, q, "SELECT e.*"+activeEndpoints+" AND e.relay_managed=1 AND e.relay_node_id=? ORDER BY e.id", node)
+	if err != nil {
+		return state, "", err
+	}
+	for _, e := range relays {
+		rawHost := strings.TrimSpace(e["relay_target_host"].(string))
+		if rawHost == "" || !slices.ContainsFunc(users, func(u db.Record) bool {
+			return e["allow_"+u["tier"].(string)] == int64(1)
+		}) {
+			continue
+		}
+		host, err := NormalizeRelayTargetHost(rawHost)
+		if err != nil {
+			continue
+		}
+		listenPort := e["relay_listen_port"].(int64)
+		if listenPort == 0 {
+			listenPort = e["client_port"].(int64)
+		}
+		targetPort := e["relay_target_port"].(int64)
+		if targetPort == 0 {
+			targetPort = e["listen_port"].(int64)
+		}
+		network := "tcp"
+		if e["protocol"] == "hysteria2" {
+			network = "udp"
+		}
+		state.Relays = append(state.Relays, RelayForward{
+			ListenAddr: "::", ListenPort: int(listenPort), Network: network,
+			Tag: fmt.Sprintf("singplane-relay-%d", e["id"]), TargetHost: host, TargetPort: int(targetPort),
+		})
 	}
 	return hashState(state)
 }

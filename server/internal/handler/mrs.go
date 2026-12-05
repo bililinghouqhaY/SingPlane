@@ -134,7 +134,7 @@ func (a *API) importMRS(_ http.ResponseWriter, r *http.Request) (any, error) {
 }
 
 func previewError(err error) error {
-	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, context.Canceled) || errors.Is(err, db.ErrUserIdentityChanged) {
 		return err
 	}
 	return bad(err.Error())
@@ -190,6 +190,7 @@ func (a *API) mrsUserRecords(r *http.Request, single bool) ([]db.Record, error) 
 		if err = json.Unmarshal([]byte(item["config_json"].(string)), &o); err != nil {
 			return nil, err
 		}
+		o.Normalize()
 		delete(item, "config_json")
 		if single {
 			host := subscriptionHost(item["domain"].(string), item["base_url"].(string), r.Host)
@@ -263,6 +264,7 @@ func (a *API) saveMRSUser(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if err = service.ValidateMRSPublication(ctx, tx, service.MRSPreviewRequest{UserID: id, UserOverride: b.Override, Mode: b.Mode, NodePrefix: &b.NodePrefix}); err != nil {
 		return nil, previewError(err)
 	}
+	b.Override.Normalize()
 	data, err := json.Marshal(b.Override)
 	if err != nil {
 		return nil, err

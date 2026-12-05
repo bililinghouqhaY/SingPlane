@@ -13,6 +13,92 @@ const vite = await createServer({
 after(() => vite.close())
 const mrs = await vite.ssrLoadModule('/src/lib/mrs.ts')
 const { nodeInstallCommand, notice } = await vite.ssrLoadModule('/src/lib/api.ts')
+const { buildEndpointPortChecklist, endpointBody, endpointDefaults } = await vite.ssrLoadModule('/src/lib/endpoints.ts')
+
+test('port checklists distinguish direct NAT, managed TCP/UDP relays and manual Realm', () => {
+  const nodes = [{ id: 1, code: 'tw1', name: '台湾' }, { id: 2, code: 'hk1', name: '香港' }]
+  const endpoint = { ...endpointDefaults(), name: '测试线路', physical_node_id: 1, listen_port: 443, client_port: 1443 }
+  function guide(changes) {
+    const result = buildEndpointPortChecklist({ ...endpoint, ...changes }, nodes)
+    assert.ok(result.copyText.startsWith('测试线路 · 防火墙 / NAT 端口放行指引'))
+    for (const [index, step] of result.steps.entries()) {
+      assert.ok(result.copyText.includes(`${index + 1}. ${step.node}\n${step.action}\n${step.detail}`))
+    }
+    return result.steps
+  }
+  const direct = guide({})
+  assert.equal(direct.length, 1)
+  assert.equal(direct[0].node, '落地节点 · TW1 · 台湾')
+  assert.match(direct[0].action, /入站 443\/TCP/)
+  assert.match(direct[0].detail, /外网 1443\/TCP → 本机 443\/TCP/)
+  for (const [protocol, transport] of [['vless', 'TCP'], ['anytls', 'TCP'], ['hysteria2', 'UDP']]) {
+    const steps = guide({ protocol, relay_node_id: 2, relay_managed: 1, relay_target_port: 8443 })
+    assert.deepEqual(steps.map(step => step.node), ['中转节点 · HK1 · 香港', '落地节点 · TW1 · 台湾'])
+    assert.ok(steps[0].action.includes('1443/' + transport))
+    assert.match(steps[0].detail, /sing-box.*1 分钟.*无需安装 Realm/)
+    assert.ok(steps[1].action.includes('443/' + transport))
+    assert.ok(steps[1].detail.includes(`外网 8443/${transport} → 本机 443/${transport}`))
+  }
+  const fallback = guide({ relay_node_id: 2, relay_managed: true, relay_target_port: 0 })
+  assert.match(fallback[1].detail, /外网 443\/TCP/)
+  const natRelay = { relay_node_id: 2, client_port: 59425, relay_listen_port: 8444, relay_target_port: 53711 }
+  for (const [protocol, transport] of [['vless', 'TCP'], ['hysteria2', 'UDP']]) {
+    const [relay, landing] = guide({ ...natRelay, protocol, relay_managed: true })
+    assert.ok(relay.action.includes(`入站 8444/${transport}`))
+    assert.ok(relay.detail.includes(`客户端入口 59425/${transport} → 中转机本地 8444/${transport}`))
+    assert.ok(landing.detail.includes(`外网 53711/${transport} → 本机 443/${transport}`))
+  }
+  const [realm] = guide({ ...natRelay, relay_managed: false })
+  assert.match(realm.action, /入站 8444\/TCP/)
+  assert.match(realm.detail, /客户端入口 59425\/TCP → 中转机本地 8444\/TCP/)
+  assert.match(realm.detail, /Realm.*0\.0\.0\.0:8444 → 落地IP:外网端口/)
+  const manual = guide({ relay_node_id: 2, relay_managed: 0, relay_target_port: 9443 })
+  assert.equal(manual.length, 2)
+  assert.match(manual[0].action, /入站 1443\/TCP/)
+  assert.match(manual[0].detail, /Realm.*0\.0\.0\.0:1443 → 落地IP:外网端口/)
+  assert.match(manual[1].action, /入站 443\/TCP/)
+  assert.doesNotMatch(manual[1].detail, /9443/)
+})
+
+test('managed relay fields normalize SQLite flags, legacy rows and direct routes', () => {
+  const defaults = endpointDefaults()
+  const { relay_managed, relay_listen_port, relay_target_host, relay_target_port, ...legacy } = defaults
+  assert.deepEqual([relay_managed, relay_listen_port, relay_target_host, relay_target_port], [false, 0, '', 0])
+  assert.deepEqual(endpointBody({ ...legacy, relay_node_id: 2 }), { ...defaults, relay_node_id: 2 })
+  const row = { ...defaults, relay_node_id: 2, relay_listen_port: 8444, relay_target_host: ' nat.example ', relay_target_port: 8443 }
+  for (const flag of [0, 1, false, true]) {
+    assert.deepEqual(endpointBody({ ...row, relay_managed: flag }), {
+      ...row, relay_managed: Boolean(flag), relay_target_host: 'nat.example',
+    })
+  }
+  assert.deepEqual(endpointBody({ ...row, relay_managed: 1, relay_node_id: null }), defaults)
+})
+
+test('managed relay editor previews the transport and effective NAT destination', async () => {
+  const { default: Editor } = await vite.ssrLoadModule('/src/components/EndpointEditor.vue')
+  const nodes = [{ id: 1, code: 'tw1' }, { id: 2, code: 'hk1' }]
+  const row = { ...endpointDefaults(), physical_node_id: 1, relay_node_id: 2, relay_managed: 1,
+    client_host: 'relay.example', client_port: 1443, relay_target_host: '2001:db8::1' }
+  async function render(overrides) {
+    const context = {}
+    await renderToString(createSSRApp(Editor, { nodes, row: { ...row, ...overrides } }), context)
+    return context.teleports.body
+  }
+  for (const [protocol, port, expected] of [
+    ['vless', 0, 'TCP）→ [2001:db8::1]:443'],
+    ['anytls', 9443, 'TCP）→ [2001:db8::1]:9443'],
+    ['hysteria2', 8443, 'UDP）→ [2001:db8::1]:8443'],
+  ]) {
+    assert.ok((await render({ protocol, relay_target_port: port })).includes(
+      '客户端 → relay.example:1443 → HK1:1443（自动转发 ' + expected + ' → TW1:443'))
+  }
+  const forwarded = await render({ client_port: 59425, relay_listen_port: 8444, relay_target_port: 53711 })
+  assert.ok(forwarded.includes('relay.example:59425 → HK1:8444（自动转发 TCP）→ [2001:db8::1]:53711'))
+  const manual = await render({ relay_managed: 0 })
+  assert.match(manual, /启用由中转节点 sing-box 自动转发/)
+  assert.doesNotMatch(manual, /转发链路/)
+  assert.doesNotMatch(await render({ relay_node_id: null }), /中转节点自动转发/)
+})
 
 async function withAdminView(view, fetch, check) {
   const { default: component } = await vite.ssrLoadModule('/src/views/' + view + '.vue')
@@ -69,6 +155,39 @@ test('admin user actions bind the displayed UID and refresh on conflict', async 
   })
 })
 
+test('unbanning sends the displayed version and refreshes a stale ban without deleting its replacement', async () => {
+  const path = '/api/v1/admin/security/bans/8'
+  const deletes = []
+  let ban = { id: 8, version: 'old/+1', ip_masked: '192.0.2.x', expires_at: 0 }
+  await withAdminView('SecurityView', async (url, options) => {
+    if (options.method === 'DELETE') {
+      deletes.push(url)
+      if (deletes.length === 1) {
+        ban = { ...ban, version: 'new' }
+        return Response.json({}, { status: 409 })
+      }
+      ban = null
+      return Response.json({})
+    }
+    if (url.endsWith('/overview')) return Response.json({ bans: ban ? [ban] : [] })
+    return Response.json({})
+  }, async state => {
+    state.tab = 'bans'
+    await new Promise(resolve => setImmediate(resolve))
+    await state.removeBan(state.activeBans[0])
+    assert.deepEqual(deletes, [path + '?expected_version=old%2F%2B1'])
+    assert.equal(state.activeBans[0].version, 'new')
+    assert.equal(notice.value.error, true)
+    assert.match(notice.value.message, /封禁记录已变化，已自动刷新/)
+    await state.removeBan(state.activeBans[0])
+    assert.deepEqual(state.activeBans, [])
+    ban = { id: 8, ip_masked: '192.0.2.x', expires_at: 0 }
+    await state.load()
+    await state.removeBan(state.activeBans[0])
+    assert.deepEqual(deletes.slice(1), [path + '?expected_version=new', path])
+  })
+})
+
 test('installer open, Realm toggle and token copy bind the displayed node code', async () => {
   let loads = 0, conflict = false
   const requests = []
@@ -114,6 +233,24 @@ test('the provider editor renders sparse saved overrides and conceals a masked U
   draft.proxy_providers.push({ name: 'feed', url: 'https://example.invalid/private-fixture' })
   assert.doesNotMatch(await render(), /private-fixture/)
   assert.equal(draft.extra_rules.length, 1)
+})
+
+test('provider and rule-provider overrides display the effective per-user enabled state', async () => {
+  const item = { name: 'feed', enabled: true, url: 'https://example.invalid/feed' }
+  for (const [component, props] of [
+    ['MrsProvidersTab', { proxyProviders: [item], globalProxyProviders: [item], customProxies: [] }],
+    ['MrsRuleProvidersTab', { providers: [item], globalProviders: [item] }],
+  ]) {
+    const { default: Editor } = await vite.ssrLoadModule('/src/components/mrs/' + component + '.vue')
+    for (const disabled of [false, true]) {
+      const html = await renderToString(createSSRApp(Editor, {
+        ...props, mode: 'user', disabledProviders: disabled ? [item.name] : [],
+      }))
+      const toggle = html.match(/<input type="checkbox"[^>]*>启用<\/label>/)?.[0]
+      assert.ok(toggle, component)
+      assert.equal(toggle.includes(' checked'), !disabled, component)
+    }
+  }
 })
 
 test('only canonical public rule files change mirrors', () => {
@@ -342,5 +479,161 @@ test('global and user save paths retain conflicting drafts and never enable a di
     globalThis.fetch = originalFetch
     delete globalThis.window
     delete globalThis.document
+  }
+})
+
+test('new VLESS endpoints use the configured SNI and matching Reality handshake server', () => {
+  const defaults = endpointDefaults()
+  assert.equal(defaults.tls_sni, 'www.cloudflare.com')
+  assert.equal(defaults.reality_handshake_server, defaults.tls_sni)
+})
+
+const { inferNodeHost, suggestFreePort, suggestEndpointMeta } = await vite.ssrLoadModule('/src/lib/endpoints.ts')
+const wizardNodes = [{ id: 1, code: 'TW1', name: '台湾' }, { id: 2, code: 'JP1', name: '日本' }]
+
+test('host suggestions prioritize direct, relay entry, relay target, then an inferred DNS suffix', () => {
+  const [node] = wizardNodes
+  const rows = [
+    { physical_node_id: 9, relay_node_id: null, client_host: '192.0.2.1' },
+    { physical_node_id: 1, relay_node_id: 2, client_host: 'jp1.nodes.example.net', relay_target_host: 'target.example' },
+    { physical_node_id: 2, relay_node_id: 1, client_host: 'entry.example' },
+    { physical_node_id: 1, relay_node_id: null, client_host: 'direct.example' },
+  ]
+  assert.equal(inferNodeHost(node, rows), 'direct.example')
+  rows.pop()
+  assert.equal(inferNodeHost(node, rows), 'entry.example')
+  rows.pop()
+  assert.equal(inferNodeHost(node, rows), 'target.example')
+  delete rows[1].relay_target_host
+  assert.equal(inferNodeHost(node, rows), 'tw1.nodes.example.net')
+  rows.pop()
+  assert.equal(inferNodeHost(node, rows), '')
+})
+
+test('port suggestions check landing and effective managed relay listeners by node and transport', () => {
+  const base = { ...endpointDefaults(), physical_node_id: 2 }
+  const rows = [
+    { ...base, physical_node_id: 1, listen_port: 8443 },
+    { ...base, relay_node_id: 1, relay_managed: 1, relay_listen_port: 8444, client_port: 9000 },
+    { ...base, relay_node_id: 1, relay_managed: true, relay_listen_port: 0, client_port: 8445, protocol: 'anytls' },
+    { ...base, listen_port: 8446 },
+    { ...base, relay_node_id: 1, relay_managed: false, client_port: 8446 },
+    { ...base, physical_node_id: 1, listen_port: 8446, protocol: 'hysteria2' },
+    { ...base, physical_node_id: 1, listen_port: 65000 },
+  ]
+  assert.equal(suggestFreePort(1, 'vless', rows, 8443), 8446)
+  assert.equal(suggestFreePort(1, 'anytls', rows, 8443), 8446)
+  assert.equal(suggestFreePort(1, 'hysteria2', rows, 8443), 8443)
+  assert.equal(suggestFreePort(1, 'vless', rows, 9000), 9000)
+  assert.equal(suggestFreePort(1, 'vless', rows, 80000), 1024)
+  assert.equal(suggestFreePort(1, 'vless', rows, 443), 1024)
+})
+
+test('suggested names are global while inbound tags and suffixes are unique on the landing node', () => {
+  const [landing, relay] = wizardNodes
+  for (const [via, name, base, second, third, fourth] of [
+    [null, '台湾直连', 'direct', 'direct2', 'direct3', 'direct4'],
+    [relay, '台湾中转(JP1)', 'jp1', 'jp1-2', 'jp1-3', 'jp1-4'],
+  ]) {
+    const rows = [
+      { name, physical_node_id: 2, tag_suffix: fourth, inbound_tag: 'in-tw1-' + fourth },
+      { name: name + '-2', physical_node_id: 1, tag_suffix: base, inbound_tag: 'other' },
+      { name: 'other', physical_node_id: 1, tag_suffix: third, inbound_tag: 'in-tw1-' + second },
+    ]
+    assert.deepEqual(suggestEndpointMeta(landing, via, 'vless', rows), {
+      name: name + '-3', tag_suffix: fourth, inbound_tag: 'in-tw1-' + fourth,
+    })
+  }
+})
+
+test('wizard uses topology hints and creates each protocol with clean credentials and an immediate saved event', async t => {
+  const { default: Wizard } = await vite.ssrLoadModule('/src/components/EndpointWizardModal.vue')
+  const endpoints = wizardNodes.map(n => ({
+    ...endpointDefaults(), physical_node_id: n.id, client_host: n.code.toLowerCase() + '.example.com', listen_port: 8443,
+  }))
+  for (const protocol of ['vless', 'hysteria2', 'anytls']) {
+    await t.test(protocol, async t => {
+      const relay = protocol !== 'vless'
+      const events = [], bodies = [], tools = []
+      t.mock.method(globalThis, 'fetch', async (url, options) => {
+        assert.equal(options.method, 'POST')
+        if (url.endsWith('/generate-reality')) {
+          tools.push('reality')
+          return Response.json({ public_key: 'public', private_key: 'private', short_id: 'short' })
+        }
+        if (url.endsWith('/generate-hy2-cert')) {
+          tools.push(JSON.parse(options.body).sni)
+          return Response.json({ sni: 'custom.example', tls_cert_pem: 'cert', tls_key_pem: 'key' })
+        }
+        assert.equal(url, '/api/v1/admin/endpoints')
+        const body = JSON.parse(options.body)
+        bodies.push(body)
+        return bodies.length === 1 ? Response.json({ error: 'retry' }, { status: 503 }) : Response.json(body)
+      })
+      globalThis.window = { setTimeout: () => 0 }
+      const props = { nodes: wizardNodes, endpoints, initialPhysicalNodeId: 1, initialRelayNodeId: relay ? 2 : null,
+        onSaved: checklist => events.push(checklist) }
+      const context = {}
+      await renderToString(createSSRApp(Wizard, props), context)
+      assert.match(context.teleports.body, /已按拓扑连线自动预选/)
+      const app = createRenderer({
+        createElement: () => ({}), insert() {}, remove() {}, parentNode() {}, nextSibling() {},
+      }).createApp({ ...Wizard, render: () => h('div') }, props)
+      app.provide(ssrContextKey, {})
+      try {
+        const state = app.mount({}).$.setupState
+        assert.equal(state.isRelay, relay)
+        state.advance()
+        assert.equal(state.step, 2)
+        state.form.protocol = protocol
+        if (relay) state.sni = 'custom.example'
+        state.advance()
+        assert.equal(state.step, 3)
+        assert.equal(state.draft.client_host, (relay ? 'jp1' : 'tw1') + '.example.com')
+        assert.equal(state.draft.listen_port, protocol === 'hysteria2' ? 8443 : 8444)
+        assert.equal(state.draft.client_port, relay ? 8447 : state.draft.listen_port)
+        state.listenPort = 52000
+        if (relay) {
+          state.relayNat = true
+          state.landingNat = true
+          state.relayListenPort = 53000
+          state.targetPort = 54000
+          assert.equal(state.draft.relay_target_host, 'tw1.example.com')
+        } else {
+          assert.equal(state.draft.client_port, 52000)
+          state.directNat = true
+        }
+        state.clientPort = 55000
+        state.name = '自定义线路'
+        state.advance()
+        assert.equal(state.step, 4)
+        await state.advance()
+        assert.equal(state.saved, null)
+        await Promise.all([state.advance(), state.advance()])
+        await state.advance()
+        assert.equal(bodies.length, 2)
+        assert.deepEqual(bodies[0], bodies[1])
+        assert.deepEqual(tools, [relay ? 'custom.example' : 'reality'])
+        const body = bodies[1]
+        assert.equal(body.name, '自定义线路')
+        assert.equal(body.allow_gold, true)
+        assert.equal(body.client_port, 55000)
+        assert.equal(body.listen_port, 52000)
+        assert.equal(body.relay_managed, relay)
+        assert.equal(body.relay_listen_port, relay ? 53000 : 0)
+        assert.equal(body.relay_target_port, relay ? 54000 : 0)
+        assert.equal(body.reality_private_key, relay ? '' : 'private')
+        assert.equal(body.reality_handshake_server, relay ? '' : 'www.cloudflare.com')
+        assert.equal(body.tls_key_pem, relay ? 'key' : '')
+        assert.equal(body.tls_alpn, protocol === 'hysteria2' ? 'h3' : '')
+        assert.equal(Boolean(body.anytls_padding_scheme), protocol === 'anytls')
+        assert.deepEqual(events, [buildEndpointPortChecklist(body, wizardNodes)])
+        assert.deepEqual(state.saved, events[0])
+      } finally {
+        app.unmount()
+        notice.value = null
+        delete globalThis.window
+      }
+    })
   }
 })

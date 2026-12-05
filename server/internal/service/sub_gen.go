@@ -83,7 +83,7 @@ func SubscriptionFor(ctx context.Context, d *sql.DB, token string, now int64) (S
 		return result, err
 	}
 	defer tx.Rollback()
-	cols := "SELECT uid,tier,proxy_uuid,hy2_password,upload_bytes,download_bytes,traffic_limit_bytes,expire_at,status FROM users WHERE "
+	cols := "SELECT uid,tier,proxy_uuid,hy2_password,anytls_password,upload_bytes,download_bytes,traffic_limit_bytes,expire_at,status FROM users WHERE "
 	users, err := db.Rows(ctx, tx, cols+"sub_token=?", token)
 	if err != nil {
 		return result, err
@@ -129,6 +129,15 @@ func SubscriptionFor(ctx context.Context, d *sql.DB, token string, now int64) (S
 	proxies := []db.Record{}
 	names := []string{}
 	for _, e := range endpoints {
+		if e["protocol"] == "anytls" {
+			pw, _ := u["anytls_password"].(string)
+			if pw == "" {
+				pw, _ = u["hy2_password"].(string)
+			}
+			proxies = append(proxies, BuildAnyTLSMihomoProxy(e, pw))
+			names = append(names, e["name"].(string))
+			continue
+		}
 		p := db.Record{"name": e["name"], "type": e["protocol"], "server": e["client_host"], "port": e["client_port"]}
 		if e["protocol"] == "vless" {
 			p["uuid"] = u["proxy_uuid"]
@@ -273,7 +282,8 @@ func injectPanelRoute(doc map[string]any, settings map[string]string, names []st
 	if err != nil {
 		return err
 	}
-	group := map[string]any{"name": groupName, "type": "fallback", "hidden": true, "url": healthCheckURL, "interval": 300}
+	group := map[string]any{"name": groupName, "type": "fallback", "url": healthCheckURL, "interval": 300}
+	hidePanelGroup := settings["panel_group_hidden"] != "false"
 	members := []string{}
 	for _, name := range names {
 		if name == groupName {
@@ -307,10 +317,14 @@ func injectPanelRoute(doc map[string]any, settings map[string]string, names []st
 				return errors.New("duplicate panel proxy group")
 			}
 			found = true
+			if h, ok := existing["hidden"].(bool); ok {
+				hidePanelGroup = h
+			}
 			continue
 		}
 		filtered = append(filtered, g)
 	}
+	group["hidden"] = hidePanelGroup
 	filtered = append(filtered, group)
 	doc["proxy-groups"] = filtered
 	dns, _ := doc["dns"].(map[string]any)
@@ -334,6 +348,17 @@ func injectPanelRoute(doc map[string]any, settings map[string]string, names []st
 	dns["enhanced-mode"] = cfg.EnhancedMode
 	dns["fake-ip-filter-mode"] = cfg.FakeIPFilterMode
 	dns["fake-ip-filter"] = cfg.FakeIPFilter
+	if hosts, ok := doc["hosts"].(map[string]any); ok {
+		panelLower := strings.ToLower(panel)
+		for key := range hosts {
+			k := strings.ToLower(strings.TrimSpace(key))
+			if k == panelLower || (strings.HasPrefix(k, "+.") && (panelLower == k[2:] || strings.HasSuffix(panelLower, k[1:]))) ||
+				(strings.HasPrefix(k, "*.") && strings.HasSuffix(panelLower, k[1:])) ||
+				(strings.HasPrefix(k, ".") && strings.HasSuffix(panelLower, k)) {
+				delete(hosts, key)
+			}
+		}
+	}
 	return nil
 }
 func mergeGroups(doc map[string]any, names []string) error {

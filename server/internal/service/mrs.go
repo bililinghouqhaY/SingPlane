@@ -10,12 +10,21 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 	"singplane/server/internal/db"
 )
 
 var domainName = regexp.MustCompile(`(?i)^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
+
+func isReservedMihomoTarget(name string) bool {
+	switch strings.ToUpper(strings.TrimSpace(name)) {
+	case "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE":
+		return true
+	}
+	return false
+}
 
 func ValidateMRSSetting(key, value string) error {
 	switch key {
@@ -24,7 +33,11 @@ func ValidateMRSSetting(key, value string) error {
 			return errors.New("invalid " + key)
 		}
 	case "panel_proxy_group":
-		if strings.ContainsAny(value, ",\r\n") {
+		if value == "" {
+			return nil
+		}
+		if len(value) > 128 || strings.TrimSpace(value) != value || strings.ContainsAny(value, ",\r\n") ||
+			strings.IndexFunc(value, unicode.IsControl) >= 0 || isReservedMihomoTarget(value) {
 			return errors.New("invalid panel proxy group name")
 		}
 	case "panel_node_filter":
@@ -41,6 +54,7 @@ func GlobalMRSConfig(settings map[string]string) (MRSConfig, error) {
 	}
 	c := emptyMRS()
 	err := json.Unmarshal([]byte(settings["mrs_global_config"]), &c)
+	c.normalizeArrays()
 	return c, err
 }
 
@@ -61,6 +75,33 @@ func mergedByName[T any](base, extra []T, key func(T) string) []T {
 	return out
 }
 
+func reorderByName[T any](items []T, order []string, key func(T) string) []T {
+	if len(order) == 0 || len(items) <= 1 {
+		return items
+	}
+	byName := make(map[string]T, len(items))
+	for _, v := range items {
+		byName[key(v)] = v
+	}
+	out := make([]T, 0, len(items))
+	seen := make(map[string]bool, len(items))
+	for _, name := range order {
+		if seen[name] {
+			continue
+		}
+		if v, ok := byName[name]; ok {
+			out = append(out, v)
+			seen[name] = true
+		}
+	}
+	for _, v := range items {
+		if !seen[key(v)] {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 const (
 	maxMRSRules     = 5000
 	maxMRSGroups    = 256
@@ -76,7 +117,11 @@ func (c MRSConfig) checkLimits() error {
 }
 
 func (o UserMRSOverride) checkLimits() error {
-	if len(o.DisabledRules) > maxMRSRules || len(o.DisabledGroups) > maxMRSGroups {
+	if len(o.DisabledRules) > maxMRSRules || len(o.DisabledGroups) > maxMRSGroups ||
+		len(o.DisabledProviders) > maxMRSProviders || len(o.DisabledCustomProxies) > maxMRSProviders ||
+		len(o.DisabledRuleProviders) > maxMRSProviders ||
+		len(o.GroupOrder) > maxMRSGroups*2 || len(o.CustomProxyOrder) > maxMRSProviders*2 ||
+		len(o.ExtraHosts) > maxMRSRules || len(o.ExtraNameserverPolicy) > maxMRSRules || len(o.ExtraFakeIPFilter) > maxMRSRules {
 		return errors.New("MRS override exceeds disabled rule or group limits")
 	}
 	return (MRSConfig{Rules: o.ExtraRules, ProxyGroups: o.ExtraGroups, ProxyProviders: o.ProxyProviders,
@@ -101,14 +146,31 @@ func effectiveMRS(c MRSConfig, o UserMRSOverride, mode string) (MRSConfig, error
 		return c, err
 	}
 	c.ProxyProviders = mergedByName(c.ProxyProviders, o.ProxyProviders, func(p MRSProxyProvider) string { return p.Name })
+	for i := range c.ProxyProviders {
+		if slices.Contains(o.DisabledProviders, c.ProxyProviders[i].Name) {
+			c.ProxyProviders[i].Enabled = false
+		}
+	}
 	c.CustomProxies = mergedByName(c.CustomProxies, o.CustomProxies, func(p MRSCustomProxy) string { return p.Name })
+	c.CustomProxies = reorderByName(c.CustomProxies, o.CustomProxyOrder, func(p MRSCustomProxy) string { return p.Name })
+	for i := range c.CustomProxies {
+		if slices.Contains(o.DisabledCustomProxies, c.CustomProxies[i].Name) {
+			c.CustomProxies[i].Enabled = false
+		}
+	}
 	c.ProxyGroups = mergedByName(c.ProxyGroups, o.ExtraGroups, func(g MRSProxyGroup) string { return g.Name })
+	c.ProxyGroups = reorderByName(c.ProxyGroups, o.GroupOrder, func(g MRSProxyGroup) string { return g.Name })
 	for i := range c.ProxyGroups {
 		if slices.Contains(o.DisabledGroups, c.ProxyGroups[i].Name) {
 			c.ProxyGroups[i].Enabled = false
 		}
 	}
 	c.RuleProviders = mergedByName(c.RuleProviders, o.ExtraRuleProviders, func(p MRSRuleProvider) string { return p.Name })
+	for i := range c.RuleProviders {
+		if slices.Contains(o.DisabledRuleProviders, c.RuleProviders[i].Name) {
+			c.RuleProviders[i].Enabled = false
+		}
+	}
 	c.DNS.Hosts = mergedByName(c.DNS.Hosts, o.ExtraHosts, func(p MRSHostEntry) string { return p.Domain })
 	c.DNS.NameserverPolicy = mergedByName(c.DNS.NameserverPolicy, o.ExtraNameserverPolicy, func(p MRSDnsPolicy) string { return p.Key })
 	c.DNS.FakeIPFilter = mergedByName(o.ExtraFakeIPFilter, c.DNS.FakeIPFilter, func(s string) string { return s })
@@ -141,6 +203,7 @@ type MRSPreviewRequest struct {
 	PanelProxyGroup *string          `json:"panel_proxy_group"`
 	PanelNodeFilter *string          `json:"panel_node_filter"`
 	UserID          int64            `json:"user_id"`
+	ExpectedUID     string           `json:"expected_uid"`
 	GlobalConfig    *MRSConfig       `json:"global_config"`
 	UserOverride    *UserMRSOverride `json:"user_override"`
 	Mode            string           `json:"mode"`
@@ -165,18 +228,18 @@ type MRSPreview struct {
 	Stats    MRSStats `json:"stats"`
 }
 type mrsMember struct {
-	ID, Upload, Download, Limit, Expiry int64
-	SubToken, Tier, Status, Mode, Raw   string
-	Enabled                             bool
-	Prefix                              sql.NullString
+	ID, Upload, Download, Limit, Expiry    int64
+	UID, SubToken, Tier, Status, Mode, Raw string
+	Enabled                                bool
+	Prefix                                 sql.NullString
 }
 
-const mrsMemberQuery = `SELECT u.id,u.sub_token,u.tier,u.status,u.upload_bytes,u.download_bytes,u.traffic_limit_bytes,u.expire_at,
+const mrsMemberQuery = `SELECT u.id,u.uid,u.sub_token,u.tier,u.status,u.upload_bytes,u.download_bytes,u.traffic_limit_bytes,u.expire_at,
  COALESCE(m.enabled,1),COALESCE(m.mode,'inherit'),m.node_prefix,COALESCE(m.config_json,'{}') FROM users u LEFT JOIN user_mrs_configs m ON m.user_id=u.id WHERE `
 
 func readMrsMember(row *sql.Row) (mrsMember, error) {
 	var u mrsMember
-	err := row.Scan(&u.ID, &u.SubToken, &u.Tier, &u.Status, &u.Upload, &u.Download, &u.Limit, &u.Expiry, &u.Enabled, &u.Mode, &u.Prefix, &u.Raw)
+	err := row.Scan(&u.ID, &u.UID, &u.SubToken, &u.Tier, &u.Status, &u.Upload, &u.Download, &u.Limit, &u.Expiry, &u.Enabled, &u.Mode, &u.Prefix, &u.Raw)
 	return u, err
 }
 
@@ -337,6 +400,9 @@ func loadPreviewSnapshot(ctx context.Context, tx *sql.Tx, req MRSPreviewRequest)
 		u, err = readMrsMember(tx.QueryRowContext(ctx, mrsMemberQuery+"u.id=?", req.UserID))
 		if err != nil {
 			return mrsSnapshot{}, err
+		}
+		if req.ExpectedUID != "" && req.ExpectedUID != u.UID {
+			return mrsSnapshot{}, db.ErrUserIdentityChanged
 		}
 	}
 	return loadMRSSnapshot(ctx, tx, u, req)

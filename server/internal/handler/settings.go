@@ -11,6 +11,21 @@ import (
 
 const upsertSetting = "INSERT INTO system_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
 
+var subAuditRanges = map[string][2]int{
+	"sub_leak_window_minutes": {5, 1440},
+	"sub_leak_ip_threshold":   {2, 100},
+	"sub_leak_req_threshold":  {5, 1000},
+	"probe_interval_minutes":  {5, 1440},
+	"probe_timeout_secs":      {2, 15},
+}
+
+func knownPublicSetting(key string) bool {
+	_, auditNumber := subAuditRanges[key]
+	_, known := db.Defaults[key]
+	_, security := service.SecurityPolicyDefaults[key]
+	return !strings.HasPrefix(key, "_") && (known || security || auditNumber || key == "sub_audit_enabled")
+}
+
 func validBaseURL(s string) bool {
 	u, err := url.Parse(s)
 	return err == nil && u.Hostname() != "" && (u.Scheme == "https" || (u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1"))) && u.User == nil && !u.ForceQuery && u.RawQuery == "" && u.Fragment == ""
@@ -24,10 +39,16 @@ func (a *API) getSettings(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	for key, def := range service.SecurityPolicyDefaults {
+		if _, ok := settings[key]; !ok {
+			settings[key] = def
+		}
+	}
 	settings["tg_bot_token_configured"] = strconv.FormatBool(settings["tg_bot_token"] != "")
 	settings["tg_bot_token"] = ""
 	delete(settings, "mrs_global_config")
 	delete(settings, "_member_descriptor_key")
+	delete(settings, "_sub_audit_key")
 	delete(settings, "mrs_global_updated_at")
 	settings["legacy_tier_tokens"] = ""
 	return settings, nil
@@ -45,13 +66,16 @@ func (a *API) selectedSettings(r *http.Request, fields []string) (map[string]str
 		case "tg_bot_token_configured":
 			key = "tg_bot_token"
 		default:
-			if _, ok := db.Defaults[key]; !ok {
+			if !knownPublicSetting(key) {
 				continue
 			}
 		}
 		if !keys[key] {
 			keys[key] = true
 			args = append(args, key)
+			if def, ok := service.SecurityPolicyDefaults[key]; ok {
+				result[key] = def
+			}
 		}
 	}
 	if len(args) == 0 {
@@ -94,11 +118,22 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) (any, error) {
 	defer tx.Rollback()
 	panelChanged := false
 	for k, v := range values {
-		if _, ok := db.Defaults[k]; !ok {
+		if !knownPublicSetting(k) {
 			return nil, bad("unknown setting: " + k)
 		}
+		if _, ok := service.SecurityPolicyDefaults[k]; ok {
+			if err := service.ValidateSecurityPolicySetting(k, v); err != nil {
+				return nil, bad(err.Error())
+			}
+		}
+		if bounds, ok := subAuditRanges[k]; ok {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < bounds[0] || n > bounds[1] || strconv.Itoa(n) != v {
+				return nil, bad(k + " must be an integer between " + strconv.Itoa(bounds[0]) + " and " + strconv.Itoa(bounds[1]))
+			}
+		}
 		switch k {
-		case "mrs_global_config", "legacy_tier_tokens":
+		case "mrs_global_config", "legacy_tier_tokens", "agent_target_version", "agent_sha256_amd64", "agent_sha256_arm64", "singbox_target_version":
 			return nil, bad("protected setting: " + k)
 		case "panel_domain", "mrs_domain", "sub_domain", "panel_proxy_group", "panel_node_filter":
 			if err := validateMRSSetting(k, v); err != nil {
@@ -108,13 +143,17 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) (any, error) {
 			if v == "" {
 				continue
 			}
-		case "tg_enabled", "sub_enable_ipv6", "sub_enable_fakeip":
+		case "tg_enabled", "sub_enable_ipv6", "sub_enable_fakeip", "sub_audit_enabled", "probe_enabled", "panel_group_hidden":
 			if v != "true" && v != "false" {
 				return nil, bad(k + " must be true or false")
 			}
 		case "singbox_sha256_amd64", "singbox_sha256_arm64":
 			if v != "" && !service.ValidSHA256(v) {
 				return nil, bad(k + " must be 64 hex characters")
+			}
+		case "agent_release_base":
+			if v != "" && !service.ValidAgentReleaseBase(v) {
+				return nil, bad("invalid agent_release_base URL")
 			}
 		case "singbox_release_base", "sub_base_url", "panel_base_url":
 			if !validBaseURL(v) {
@@ -129,7 +168,7 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) (any, error) {
 			return nil, err
 		}
 		switch k {
-		case "panel_domain", "panel_proxy_group", "panel_node_filter":
+		case "panel_domain", "panel_proxy_group", "panel_node_filter", "mrs_domain", "sub_domain", "panel_group_hidden":
 			n, err := res.RowsAffected()
 			if err != nil {
 				return nil, err
@@ -138,6 +177,9 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 	}
 	if panelChanged {
+		if err := service.ValidateMRSPublication(r.Context(), tx, service.MRSPreviewRequest{}); err != nil {
+			return nil, previewError(err)
+		}
 		if _, err := advanceGlobalMRSRevision(r.Context(), tx); err != nil {
 			return nil, err
 		}

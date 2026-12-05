@@ -27,8 +27,12 @@ func (a *API) adminStatus(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	nodes, err := db.Rows(ctx, tx, `SELECT id,code,name,region,status,core_alive,last_seen_at,last_error
+	nodes, err := db.Rows(ctx, tx, `SELECT id,code,name,region,status,core_alive,last_seen_at,last_error,last_tcp_conns,last_udp_conns,probe_requested_at
 		FROM nodes WHERE status='active' ORDER BY sort_order,id`)
+	if err != nil {
+		return nil, err
+	}
+	probes, err := service.NodeProbesMap(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +77,13 @@ func (a *API) adminStatus(_ http.ResponseWriter, r *http.Request) (any, error) {
 		days /= float64(len(endpoints))
 	}
 	for _, node := range nodes {
-		up, err := addUptime(node, node["id"].(int64), 0)
+		id := node["id"].(int64)
+		if p := probes[id]; p != nil {
+			node["probes"] = p
+		} else {
+			node["probes"] = map[string]service.ProbeResult{}
+		}
+		up, err := addUptime(node, id, 0)
 		if err != nil {
 			return nil, err
 		}

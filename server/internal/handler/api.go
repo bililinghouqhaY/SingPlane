@@ -11,7 +11,9 @@ import (
 	"log"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -24,10 +26,11 @@ import (
 )
 
 type API struct {
-	db      *sql.DB
-	auth    *auth.Auth
-	billing service.Billing
-	tg      *service.Notifier
+	settingsMu sync.Mutex
+	db         *sql.DB
+	auth       *auth.Auth
+	billing    service.Billing
+	tg         *service.Notifier
 }
 type endpoint func(http.ResponseWriter, *http.Request) (any, error)
 type apiError struct {
@@ -56,11 +59,36 @@ func wrap(fn endpoint) http.HandlerFunc {
 
 func writeAPIError(w http.ResponseWriter, r *http.Request, err error) {
 	var e apiError
+	var maxErr *http.MaxBytesError
+	if b, ok := r.Body.(*limitedRequestBody); ok && b.oversized != nil {
+		err = b.oversized
+	}
 	switch {
+	case errors.As(err, &maxErr):
+		if g := requestSecGuard(r); g != nil {
+			_ = g.RecordEvent(r.Context(), service.SecurityEventInput{
+				Category: service.SecCatOversizedBody, ClientIP: clientIP(r), Path: r.URL.Path,
+			}, time.Now())
+		}
+		e = apiError{http.StatusRequestEntityTooLarge, "request body exceeds size limit"}
 	case errors.As(err, &e):
 	case errors.Is(err, db.ErrUserIdentityChanged):
 		e = apiError{409, err.Error()}
 	case errors.Is(err, auth.ErrCredentials), errors.Is(err, service.ErrNodeToken):
+		if r.Method == http.MethodPost {
+			if g := requestSecGuard(r); g != nil {
+				cat := service.SecCatAuthFailure
+				if errors.Is(err, service.ErrNodeToken) {
+					cat = service.SecCatAgentTokenProbe
+				}
+				_ = g.RecordEvent(r.Context(), service.SecurityEventInput{
+					Category: cat,
+					Severity: "warn",
+					ClientIP: service.ExtractClientIP(r),
+					Path:     r.URL.Path,
+				}, time.Now())
+			}
+		}
 		e = apiError{401, "authentication required"}
 	case errors.Is(err, sql.ErrNoRows):
 		e = apiError{404, "record not found"}
@@ -76,6 +104,14 @@ func decode(r *http.Request, dst any) error {
 	return decodeBody(r, dst, false)
 }
 
+func bodyDecodeError(err error, message string) error {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		return maxErr
+	}
+	return bad(message)
+}
+
 func decodeBody(r *http.Request, dst any, optional bool) error {
 	d := json.NewDecoder(r.Body)
 	d.UseNumber()
@@ -84,11 +120,11 @@ func decodeBody(r *http.Request, dst any, optional bool) error {
 		if optional && err == io.EOF {
 			return nil
 		}
-		return bad("invalid JSON body")
+		return bodyDecodeError(err, "invalid JSON body")
 	}
 	var extra any
 	if err := d.Decode(&extra); err != io.EOF {
-		return bad("expected a single JSON value")
+		return bodyDecodeError(err, "expected a single JSON value")
 	}
 	return nil
 }
@@ -111,9 +147,9 @@ func New(d *sql.DB, c config.Config) (http.Handler, error) {
 		return nil, err
 	}
 	n := &service.Notifier{DB: d}
-	a := &API{d, authn, service.Billing{DB: d, Notifier: n}, n}
+	a := &API{db: d, auth: authn, billing: service.Billing{DB: d, Notifier: n}, tg: n}
 	r := chi.NewRouter()
-	r.Use(securityHeaders, middleware.Recoverer, requestBodyLimit, a.rateLimits)
+	r.Use(securityHeaders, middleware.Recoverer, a.ipBanFilter, requestBodyLimit, a.rateLimits)
 	r.NotFound(jsonNotFound)
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("OK\n")) })
 	r.Post("/api/v1/agent/sync", wrap(a.sync))
@@ -149,6 +185,16 @@ func New(d *sql.DB, c config.Config) (http.Handler, error) {
 		r.Route("/backups", a.backupRoutes)
 		r.Get("/dashboard", wrap(a.dashboard))
 		r.Get("/status", wrap(a.adminStatus))
+		r.Get("/sub-audit", wrap(a.subAudit))
+		r.Get("/users/{id}/sub-audit", wrap(a.userSubAudit))
+		r.Get("/security/overview", wrap(a.securityOverview))
+		r.Get("/security/bans", wrap(a.listSecurityBans))
+		r.Post("/security/bans", wrap(a.createSecurityBan))
+		r.Delete("/security/bans/{id}", wrap(a.deleteSecurityBan))
+		r.Get("/security/active-devices", wrap(a.activeDevices))
+		r.Get("/probes", wrap(a.listProbes))
+		r.Post("/probes/run-all", wrap(a.triggerAllProbes))
+		r.Get("/agent-releases", wrap(a.listAgentReleases))
 		r.Get("/analytics/users/{id}", wrap(a.userAnalytics))
 		r.Get("/analytics/endpoints/{id}", wrap(a.endpointAnalytics))
 		r.Get("/passkeys", wrap(a.passkeys))
@@ -184,11 +230,15 @@ func New(d *sql.DB, c config.Config) (http.Handler, error) {
 		r.Get("/nodes/{id}/install-cmd", wrap(a.install))
 		r.Post("/nodes/{id}/upgrade", wrap(a.upgrade))
 		r.Post("/nodes/upgrade-all", wrap(a.upgrade))
+		r.Post("/nodes/{id}/upgrade-agent", wrap(a.upgradeAgent))
+		r.Post("/nodes/upgrade-agent-all", wrap(a.upgradeAgent))
+		r.Post("/nodes/{id}/probe", wrap(a.triggerNodeProbe))
 		r.Post("/nodes/reorder", wrap(a.reorderNodes))
+		r.Post("/endpoints/reorder", wrap(a.reorderEndpoints))
 		r.Post("/tools/generate-reality", wrap(generateReality))
 		r.Post("/tools/generate-hy2-cert", wrap(generateHY2Cert))
 		r.Get("/settings", wrap(a.getSettings))
-		r.Put("/settings", wrap(a.putSettings))
+		r.Put("/settings", wrap(a.updateSettings))
 		r.Post("/settings/test-telegram", wrap(func(w http.ResponseWriter, r *http.Request) (any, error) {
 			err := n.TestTelegram(r.Context())
 			msg := ""
@@ -248,25 +298,158 @@ func (a *API) sync(w http.ResponseWriter, r *http.Request) (any, error) {
 	return a.billing.Sync(r.Context(), token, body, time.Now())
 }
 func (a *API) subscription(w http.ResponseWriter, r *http.Request, token string, mrs bool) {
-	generate := service.SubscriptionFor
+	now := time.Now().Unix()
+	var body []byte
+	var headers http.Header
+	var contentType string
+	formatName := "mihomo"
 	if mrs {
-		generate = service.MRSFor
+		formatName = "mrs"
+		result, err := service.MRSFor(r.Context(), a.db, token, now)
+		if errors.Is(err, service.ErrSubscription) {
+			a.subscriptionNotFound(w, r, token, mrs)
+			return
+		}
+		if err != nil {
+			log.Printf("subscription generation: %v", err)
+			http.Error(w, "subscription generation failed", 500)
+			return
+		}
+		body, headers = result.YAML, result.Headers
+	} else {
+		rawFormat := strings.TrimSpace(r.URL.Query().Get("format"))
+		if strings.EqualFold(rawFormat, "mrs") {
+			// Preserve MRS token/path isolation: ?format=mrs on /sub/ or /?token= never triggers MRS.
+			rawFormat = ""
+		}
+		if norm, err := service.NormalizeSubFormat(rawFormat); err == nil {
+			formatName = norm
+		}
+		result, err := service.SubscriptionFormatted(r.Context(), a.db, token, rawFormat, now)
+		if errors.Is(err, service.ErrSubscriptionFormat) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if errors.Is(err, service.ErrSubscription) {
+			a.subscriptionNotFound(w, r, token, mrs)
+			return
+		}
+		if err != nil {
+			log.Printf("subscription generation: %v", err)
+			http.Error(w, "subscription generation failed", 500)
+			return
+		}
+		body, headers, contentType = result.Body, result.Headers, result.ContentType
 	}
-	result, err := generate(r.Context(), a.db, token, time.Now().Unix())
-	if errors.Is(err, service.ErrSubscription) {
-		http.NotFound(w, r)
-		return
+	if userID, kind, _ := a.resolveSubAuditUser(r.Context(), token, mrs); userID > 0 {
+		if err := service.RecordSubAccess(r.Context(), a.db, a.tg, service.SubAccessEvent{
+			UserID:     userID,
+			Kind:       kind,
+			Format:     formatName,
+			ClientIP:   service.ExtractClientIP(r),
+			UserAgent:  r.UserAgent(),
+			StatusCode: http.StatusOK,
+		}); err != nil {
+			log.Printf("subscription audit: %v", err)
+		}
 	}
-	if err != nil {
-		log.Printf("subscription generation: %v", err)
-		http.Error(w, "subscription generation failed", 500)
-		return
-	}
-	for k, v := range result.Headers {
+	for k, v := range headers {
 		w.Header()[k] = v
 	}
-	w.Write(result.YAML)
+	if contentType != "" {
+		w.Header().Set("Content-Type", contentType)
+	}
+	w.Write(body)
 }
+
+func (a *API) subscriptionNotFound(w http.ResponseWriter, r *http.Request, token string, mrs bool) {
+	_, _, err := a.resolveSubAuditUser(r.Context(), token, mrs)
+	if errors.Is(err, sql.ErrNoRows) {
+		// A member can also paste a known subscription link on the other route.
+		_, _, err = a.resolveSubAuditUser(r.Context(), token, !mrs)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		_ = a.secGuard().RecordEvent(r.Context(), service.SecurityEventInput{
+			Category: service.SecCatTokenBruteforce, ClientIP: clientIP(r), Path: r.URL.Path,
+		}, time.Now())
+	}
+	http.NotFound(w, r)
+}
+
+func (a *API) resolveSubAuditUser(ctx context.Context, token string, mrs bool) (int64, string, error) {
+	if token == "" {
+		return 0, "", sql.ErrNoRows
+	}
+	var id int64
+	if mrs {
+		err := a.db.QueryRowContext(ctx, "SELECT id FROM users WHERE mrs_token<>'' AND mrs_token=?", token).Scan(&id)
+		return id, "mrs", err
+	}
+	err := a.db.QueryRowContext(ctx, "SELECT id FROM users WHERE sub_token=?", token).Scan(&id)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return id, "sub", err
+	}
+	var raw string
+	if err := a.db.QueryRowContext(ctx, "SELECT value FROM system_settings WHERE key='legacy_tier_tokens'").Scan(&raw); err != nil {
+		return 0, "", err
+	}
+	var aliases map[string]struct {
+		UID string `json:"uid"`
+	}
+	if err := json.Unmarshal([]byte(raw), &aliases); err != nil {
+		return 0, "", err
+	}
+	if alias, ok := aliases[token]; ok {
+		err := a.db.QueryRowContext(ctx, "SELECT id FROM users WHERE uid=?", alias.UID).Scan(&id)
+		return id, "legacy", err
+	}
+	return 0, "", sql.ErrNoRows
+}
+
+func (a *API) updateSettings(w http.ResponseWriter, r *http.Request) (any, error) {
+	var values map[string]string
+	if err := decode(r, &values); err != nil {
+		return nil, err
+	}
+	window, setWindow := values["token_bruteforce_window_minutes"]
+	threshold, setThreshold := values["token_bruteforce_threshold"]
+	if setWindow || setThreshold {
+		// Serialize partial edits so both values are validated against the latest write.
+		a.settingsMu.Lock()
+		defer a.settingsMu.Unlock()
+		policy, err := service.CurrentSecurityPolicy(r.Context(), a.db)
+		if err != nil {
+			return nil, err
+		}
+		if setWindow {
+			if err := service.ValidateSecurityPolicySetting("token_bruteforce_window_minutes", window); err != nil {
+				return nil, bad(err.Error())
+			}
+			policy.TokenBruteforceWindowMinutes, _ = strconv.Atoi(window)
+		}
+		if setThreshold {
+			if err := service.ValidateSecurityPolicySetting("token_bruteforce_threshold", threshold); err != nil {
+				return nil, bad(err.Error())
+			}
+			policy.TokenBruteforceThreshold, _ = strconv.Atoi(threshold)
+		}
+		if err := service.ValidateStrikeWindow(policy.TokenBruteforceWindowMinutes, policy.TokenBruteforceThreshold); err != nil {
+			return nil, bad(err.Error())
+		}
+	}
+	body, err := json.Marshal(values)
+	if err != nil {
+		return nil, err
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	result, err := a.putSettings(w, r)
+	_, setDuration := values["auto_ban_minutes"]
+	if err == nil && (setWindow || setThreshold || setDuration) {
+		a.secGuard().InvalidateCache()
+	}
+	return result, err
+}
+
 func (a *API) status(w http.ResponseWriter, r *http.Request) (any, error) {
 	var initialized bool
 	if err := a.db.QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM admins)").Scan(&initialized); err != nil {
