@@ -141,6 +141,7 @@ export interface User {
   remark: string
 }
 export interface NodeItem {
+  retiring_at?: number
   id: number
   sort_order?: number
   code: string
@@ -240,7 +241,9 @@ export interface BackupStats {
   users: number
   nodes: number
   endpoints: number
-  mrs_overrides: number
+  mrs_overrides?: number
+  overrides?: number
+  sub_overrides?: number
   settings: number
 }
 
@@ -248,7 +251,7 @@ export interface BackupSnapshot {
   id: number
   label: string
   kind: 'manual' | 'auto_pre_restore' | 'scheduled'
-  scope: 'full' | 'mrs'
+  scope: 'full' | 'mrs' | 'sub'
   sha256: string
   size_bytes: number
   stats: BackupStats
@@ -294,6 +297,7 @@ export interface MemberEndpoint {
 }
 
 export interface MemberProfile {
+  sub_enabled?: boolean
   user: Pick<User, 'username' | 'tier' | 'upload_bytes' | 'download_bytes' |
     'traffic_limit_bytes' | 'reset_day' | 'expire_at'> & { uid?: string }
   sub_url: string
@@ -323,6 +327,7 @@ export interface MRSHostEntry {
 
 export interface MRSBasicConfig {
   mixed_port: number
+  log_level?: string
   ipv6: boolean
   allow_lan: boolean
   unified_delay: boolean
@@ -354,6 +359,12 @@ export interface MRSDnsConfig {
   nameserver: string[]
   direct_nameserver: string[]
   hosts: MRSHostEntry[]
+  cache_algorithm?: string
+  prefer_h3?: boolean
+  respect_rules?: boolean
+  use_hosts?: boolean
+  use_system_hosts?: boolean
+  rebind?: boolean
 }
 
 export interface MRSBuiltinProvider {

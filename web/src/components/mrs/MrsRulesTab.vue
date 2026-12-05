@@ -14,6 +14,9 @@ const emit = defineEmits<{ 'update:rules': [value: MRSRuleItem[]]; 'update:disab
 const kinds = ['DOMAIN','DOMAIN-SUFFIX','DOMAIN-WILDCARD','DOMAIN-REGEX','IP-CIDR','DST-PORT','RULE-SET','AND','MATCH']
 const categories = { direct: '直连', reject: '拦截', ai: 'AI', media: '媒体', custom: '自定义', fallback: '兜底' }
 const category = ref<keyof typeof categories | ''>('')
+const search = ref('')
+const displayLimit = ref(100)
+const inheritedOpen = ref(false)
 const batch = ref(false)
 const draft = ref('')
 const error = ref('')
@@ -29,8 +32,16 @@ function parse(rule: string) {
   const target = parts.pop()?.trim() ?? ''
   return { type, value: parts.join(','), target, noResolve }
 }
+const query = computed(() => search.value.trim().toLowerCase())
 const rows = computed(() => props.rules.map((item, i) => ({ item, i, fields: parse(item.rule) }))
-  .filter(({ item }) => !category.value || item.category === category.value))
+  .filter(({ item }) => (!category.value || item.category === category.value) &&
+    (!query.value || item.rule.toLowerCase().includes(query.value))))
+const displayedRows = computed(() => rows.value.slice(0, displayLimit.value))
+const baseTargets = computed(() => [...new Set(['DIRECT', 'REJECT', ...props.targetGroups])])
+function targetOptions(target: string) {
+  return target && !baseTargets.value.includes(target) ? [...baseTargets.value, target] : baseTargets.value
+}
+watch([category, query], () => { displayLimit.value = 100 })
 
 function edit(i: number, patch: Partial<MRSRuleItem>) {
   emit('update:rules', props.rules.map((item, j) => i === j ? { ...item, ...patch } : item))
@@ -51,7 +62,10 @@ function addRule() {
   const list = props.rules.slice()
   const fallback = list.findIndex(item => item.enabled && parse(item.rule).type === 'MATCH')
   const item: MRSRuleItem = { enabled: true, category: category.value || 'custom', rule: 'DOMAIN,,DIRECT' }
-  list.splice(fallback === -1 ? list.length : fallback, 0, item)
+  const insertAt = fallback === -1 ? list.length : fallback
+  list.splice(insertAt, 0, item)
+  search.value = ''
+  if (insertAt >= displayLimit.value) displayLimit.value = insertAt + 1
   emit('update:rules', list)
 }
 function inherited(rule: string) {
@@ -119,12 +133,14 @@ function apply() {
           <button class="btn mini" type="button" @click="batch = false">放弃文本编辑</button></div>
       </div>
       <template v-else>
-        <div class="tools"><label>规则类别<select v-model="category"><option value="">全部</option>
+        <div class="tools">
+          <input v-model="search" type="search" class="rule-search" aria-label="搜索规则" placeholder="搜索规则内容或目标">
+          <label>规则类别<select v-model="category"><option value="">全部</option>
           <option v-for="(label, key) in categories" :key="key" :value="key">{{ label }}</option></select></label>
           <button type="button" class="btn mini" @click="addRule"><Plus :size="14" />添加规则</button>
         </div>
         <p v-if="!rows.length" class="muted">当前类别没有规则</p>
-        <article v-for="({ item, i, fields }, pos) in rows" :key="i" class="rule">
+        <article v-for="({ item, i, fields }, pos) in displayedRows" :key="i" class="rule">
           <header><label class="check-row"><input type="checkbox" :checked="item.enabled" @change="edit(i, { enabled: checked($event) })">启用</label>
             <select class="category" aria-label="规则类别" :value="item.category" @change="edit(i, { category: input($event) as MRSRuleItem['category'] })">
               <option v-for="(label, key) in categories" :key="key" :value="key">{{ label }}</option></select>
@@ -138,33 +154,44 @@ function apply() {
               <option v-for="type in kinds" :key="type">{{ type }}</option></select></label>
             <label v-if="fields.type !== 'MATCH'">匹配值<input class="mono" :value="fields.value" @input="editFields(i, { value: input($event) })"></label>
             <label>目标策略<select :value="fields.target" @change="editFields(i, { target: input($event) })">
-              <option v-for="name in new Set(['DIRECT','REJECT', ...targetGroups, fields.target])" :key="name">{{ name }}</option></select></label>
+              <option v-for="name in targetOptions(fields.target)" :key="name">{{ name }}</option></select></label>
             <label v-if="fields.type !== 'MATCH'" class="check-row"><input type="checkbox" :checked="fields.noResolve" @change="editFields(i, { noResolve: checked($event) })">no-resolve</label>
           </div>
           <label v-else>原始规则<input class="mono" :value="item.rule" @change="edit(i, { rule: input($event) })"></label>
         </article>
+        <div v-if="rows.length > displayedRows.length" class="load-more">
+          <span class="muted">已显示 {{ displayedRows.length }} / {{ rows.length }} 条规则</span>
+          <button type="button" class="btn mini" @click="displayLimit += 100">再显示 100 条</button>
+          <button type="button" class="btn mini" @click="displayLimit = rows.length">显示全部</button>
+        </div>
       </template>
     </section>
-    <details v-if="mode === 'user'" class="glass panel inherited">
+    <details v-if="mode === 'user'" class="glass panel inherited" @toggle="inheritedOpen = ($event.target as HTMLDetailsElement).open">
       <summary>继承自全局的规则 · {{ globalRules?.length ?? 0 }} 条（已禁用 {{ disabledRules?.length ?? 0 }} 条）</summary>
-      <label v-for="(item, i) in globalRules" :key="i" class="check-row">
-        <input type="checkbox" :checked="item.enabled && !disabledRules?.includes(item.rule)" :disabled="!item.enabled" @change="inherited(item.rule)">
-        <code>{{ item.rule }}</code>
-      </label>
-      <p v-if="!globalRules?.length" class="muted">暂无全局规则</p>
+      <template v-if="inheritedOpen">
+        <label v-for="(item, i) in globalRules" :key="i" class="check-row">
+          <input type="checkbox" :checked="item.enabled && !disabledRules?.includes(item.rule)" :disabled="!item.enabled" @change="inherited(item.rule)">
+          <code>{{ item.rule }}</code>
+        </label>
+        <p v-if="!globalRules?.length" class="muted">暂无全局规则</p>
+      </template>
     </details>
   </div>
 </template>
 
 <style scoped>
-.rules, .batch { display: grid; gap: 14px; min-width: 0; }
+.rules, .batch { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; min-width: 0; }
+.panel { min-width: 0; max-width: 100%; }
 .inherited summary { font-weight: 650; cursor: pointer; }
 .inherited label, .inherited p { margin-top: 10px; overflow-wrap: anywhere; }
 .inherited input { flex-shrink: 0; }
-.modes, .tools, .rule header { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.modes, .tools, .rule header, .load-more { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .modes button[aria-pressed="true"] { background: var(--accent-bg); color: var(--accent); }
 .tools { justify-content: space-between; align-items: flex-end; margin-bottom: 12px; }
-.rule { border: 1px solid var(--line); border-radius: 15px; background: var(--card); padding: 13px; margin-top: 10px; }
+.rule-search { flex: 1 1 180px; min-width: 0; }
+.rule { border: 1px solid var(--line); border-radius: 15px; background: var(--card); padding: 13px; margin-top: 10px; min-width: 0; content-visibility: auto; contain-intrinsic-size: auto 112px; }
+.load-more { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12px; }
+.load-more span { margin-right: auto; }
 .rule header { margin-bottom: 10px; }
 .category { width: auto; padding: 4px 7px; font-size: 12px; }
 .spacer { flex: 1; }

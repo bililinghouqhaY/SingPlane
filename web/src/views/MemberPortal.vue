@@ -32,6 +32,9 @@ import QrCodeModal from '../components/QrCodeModal.vue'
 const props = defineProps<{ uid: string }>()
 type SubscriptionLinks = Omit<MemberProfile, 'user' | 'passkeys' | 'endpoints' | 'status_summary'>
 const data = ref<MemberProfile | null>(null)
+function isSubEnabled(profile: MemberProfile | null | undefined) {
+  return profile?.sub_enabled !== false
+}
 const loading = ref(true)
 const error = ref('')
 let ended = false
@@ -42,11 +45,11 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const profile = await api<MemberProfile>('portal/me')
+    const profile = await api<MemberProfile>('portal/me?expected_uid=' + encodeURIComponent(props.uid))
     if (request === profileRequest) {
       if (profile.user.uid && profile.user.uid !== props.uid) throw new Error('成员账户已变更，请刷新页面')
-      if (data.value && (data.value.sub_url !== profile.sub_url || data.value.mrs_url !== profile.mrs_url ||
-        data.value.mrs_enabled !== profile.mrs_enabled)) invalidate()
+      if (data.value && (data.value.sub_url !== profile.sub_url || data.value.sub_enabled !== profile.sub_enabled ||
+        data.value.mrs_url !== profile.mrs_url || data.value.mrs_enabled !== profile.mrs_enabled)) invalidate()
       data.value = profile
     }
   } catch (e) {
@@ -97,15 +100,31 @@ const legend = [
 const subscriptions = computed(() => {
   const profile = data.value
   if (!profile) return []
-  const links = [{
-    id: 'sub' as const, title: '标准节点订阅 (/sub/)', rotateLabel: '轮换标准订阅链接',
-    copyLabel: '复制链接', importLabel: '一键导入 ' + formats[format.value].client,
+  const list: {
+    id: Subscription
+    title: string
+    disabled?: boolean
+    rotateLabel: string
+    copyLabel: string
+    importLabel: string
+  }[] = [{
+    id: 'sub',
+    title: '标准节点订阅 (/sub/)',
+    disabled: !isSubEnabled(profile),
+    rotateLabel: '轮换标准订阅链接',
+    copyLabel: '复制链接',
+    importLabel: '一键导入 ' + formats[format.value].client,
   }]
-  const mrs = {
-    id: 'mrs' as const, title: 'MRS 聚合订阅 (/mrs/)', rotateLabel: '轮换 MRS 订阅链接',
-    copyLabel: '复制 MRS 链接', importLabel: '一键导入 MRS 配置',
+  if (profile.mrs_enabled && profile.mrs_url) {
+    list.push({
+      id: 'mrs',
+      title: 'MRS 聚合订阅 (/mrs/)',
+      rotateLabel: '轮换 MRS 订阅链接',
+      copyLabel: '复制 MRS 链接',
+      importLabel: '一键导入 MRS 配置',
+    })
   }
-  return profile.mrs_enabled && profile.mrs_url ? [...links, mrs] : links
+  return list
 })
 function availability(line: MemberEndpoint) {
   const hourly = granularity.value === 'hour'
@@ -165,6 +184,7 @@ async function verifyMember() {
     throw new Error('成员会话已变更，请刷新页面')
 }
 function rotate(scope: Subscription) {
+  if (scope === 'sub' && !isSubEnabled(data.value)) return
   const message = scope === 'sub'
     ? '仅轮换标准节点订阅链接（MRS 链接保持不变，刷新后自动同步新节点源）'
     : '仅轮换 MRS 聚合订阅链接（标准订阅链接保持不变）'
@@ -205,12 +225,14 @@ function qrTargets(profile: MemberProfile) {
   function add(id: string, label: string, raw: string | undefined, scheme = 'https:') {
     if (raw && usableLink(raw, scheme)) targets.push({ id, label, url: raw })
   }
-  add('mihomo', formats.mihomo.label, profile.sub_url)
+  if (isSubEnabled(profile)) add('mihomo', formats.mihomo.label, profile.sub_url)
   if (profile.mrs_enabled) add('mrs', 'MRS 聚合', profile.mrs_url)
-  add('singbox', formats.singbox.label, profile.sub_singbox_url)
-  add('shadowrocket', 'Shadowrocket 一键导入', profile.shadowrocket_import_url, 'sub:')
-  add('base64', formats.base64.label, profile.sub_base64_url)
-  add('uri', formats.uri.label, profile.sub_uri_url)
+  if (isSubEnabled(profile)) {
+    add('singbox', formats.singbox.label, profile.sub_singbox_url)
+    add('shadowrocket', 'Shadowrocket 一键导入', profile.shadowrocket_import_url, 'sub:')
+    add('base64', formats.base64.label, profile.sub_base64_url)
+    add('uri', formats.uri.label, profile.sub_uri_url)
+  }
   return targets
 }
 function copyQrTarget(url: string) {
@@ -232,6 +254,10 @@ function subscriptionAction(kind: Subscription, action: 'reveal' | 'copy' | 'imp
       throw new Error('成员账户已变更，请刷新页面')
     if (!profile.user.uid) await verifyMember()
     if (!current()) return
+    if (kind === 'sub' && !isSubEnabled(profile)) {
+      data.value = profile
+      throw new Error('标准订阅已由管理员停用')
+    }
     const entry = formats[format.value]
     const url = kind === 'sub' ? profile[entry.field] : profile.mrs_enabled && profile.mrs_url
     if (!url || !usableLink(url, 'https:')) throw new Error('订阅链接暂不可用')
@@ -309,32 +335,41 @@ function subscriptionAction(kind: Subscription, action: 'reveal' | 'copy' | 'imp
               </div>
             </header>
             <article v-for="sub in subscriptions" :key="sub.id" class="subscription-type">
-              <header><h3>{{ sub.title }}</h3></header>
-              <div v-if="sub.id === 'sub'" class="time-switch format-select" role="group" aria-label="标准订阅格式">
-                <button v-for="(entry, key) in formats" :key="key" type="button" :aria-pressed="format === key"
-                  :disabled="busy || loading" @click="invalidate(); format = key">{{ entry.label }}</button>
-              </div>
-              <div class="subscription-field">
-                <span class="mono">{{ revealed?.kind === sub.id ? revealed.url : '•••• •••• •••• ••••' }}</span>
-                <button class="icon" :disabled="busy || loading" :aria-label="(revealed?.kind === sub.id ? '隐藏' : '显示') + sub.title + '链接'"
-                  :aria-pressed="revealed?.kind === sub.id" @click="subscriptionAction(sub.id, 'reveal')">
-                  <component :is="revealed?.kind === sub.id ? EyeOff : Eye" />
+              <header>
+                <h3>{{ sub.title }}</h3>
+                <span v-if="sub.disabled" class="pill amber">已停用</span>
+              </header>
+              <p v-if="sub.disabled" class="sub-disabled-notice" role="status">
+                <CircleAlert :size="16" aria-hidden="true" />
+                <span>标准订阅已由管理员停用，如需恢复请联系管理员。</span>
+              </p>
+              <template v-else>
+                <div v-if="sub.id === 'sub'" class="time-switch format-select" role="group" aria-label="标准订阅格式">
+                  <button v-for="(entry, key) in formats" :key="key" type="button" :aria-pressed="format === key"
+                    :disabled="busy || loading" @click="invalidate(); format = key">{{ entry.label }}</button>
+                </div>
+                <div class="subscription-field">
+                  <span class="mono">{{ revealed?.kind === sub.id ? revealed.url : '•••• •••• •••• ••••' }}</span>
+                  <button class="icon" :disabled="busy || loading" :aria-label="(revealed?.kind === sub.id ? '隐藏' : '显示') + sub.title + '链接'"
+                    :aria-pressed="revealed?.kind === sub.id" @click="subscriptionAction(sub.id, 'reveal')">
+                    <component :is="revealed?.kind === sub.id ? EyeOff : Eye" />
+                  </button>
+                </div>
+                <div class="subscription-actions">
+                  <button class="btn" :disabled="busy || loading" @click="subscriptionAction(sub.id, 'copy')">
+                    <Copy :size="15" />{{ sub.copyLabel }}
+                  </button>
+                  <button class="btn" :disabled="busy || loading" @click="subscriptionAction(sub.id, 'import')">
+                    <Download :size="15" />{{ sub.importLabel }}
+                  </button>
+                  <button class="btn" :disabled="busy || loading" @click="subscriptionAction(sub.id, 'qr')">
+                    <QrCode :size="15" />二维码
+                  </button>
+                </div>
+                <button class="link rotate-link" :disabled="busy || loading" @click="rotate(sub.id)">
+                  <RotateCw :size="14" />{{ sub.rotateLabel }}
                 </button>
-              </div>
-              <div class="subscription-actions">
-                <button class="btn" :disabled="busy || loading" @click="subscriptionAction(sub.id, 'copy')">
-                  <Copy :size="15" />{{ sub.copyLabel }}
-                </button>
-                <button class="btn" :disabled="busy || loading" @click="subscriptionAction(sub.id, 'import')">
-                  <Download :size="15" />{{ sub.importLabel }}
-                </button>
-                <button class="btn" :disabled="busy || loading" @click="subscriptionAction(sub.id, 'qr')">
-                  <QrCode :size="15" />二维码
-                </button>
-              </div>
-              <button class="link rotate-link" :disabled="busy || loading" @click="rotate(sub.id)">
-                <RotateCw :size="14" />{{ sub.rotateLabel }}
-              </button>
+              </template>
             </article>
           </section>
           <section class="glass panel member-reliability">
@@ -421,4 +456,15 @@ function subscriptionAction(kind: Subscription, action: 'reveal' | 'copy' | 'imp
 
 <style scoped>
 .format-select { width: fit-content; max-width: 100%; flex-wrap: wrap; margin: 0 0 10px; }
+.sub-disabled-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 11px 14px;
+  border-radius: 12px;
+  background: var(--amber-bg);
+  color: var(--amber);
+  font-size: 13px;
+  line-height: 1.5;
+}
 </style>

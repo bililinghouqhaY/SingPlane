@@ -17,7 +17,10 @@ const { data, loading, error, load } = useResource(
       items<Endpoint>('endpoints'),
       items<PhysicalNode>('nodes'),
     ])
-    return { endpoints: endpoints.map(row => ({ ...row, ...normalizedRelay(row) })), nodes }
+    return {
+      endpoints: endpoints.map(row => ({ ...row, ...normalizedRelay(row) })),
+      nodes: nodes.filter(node => !node.retiring_at),
+    }
   },
   { endpoints: [] as Endpoint[], nodes: [] as PhysicalNode[] },
 )

@@ -30,7 +30,7 @@ type State struct {
 }
 
 const activeEndpoints = ` FROM endpoints e JOIN nodes p ON p.id=e.physical_node_id LEFT JOIN nodes r ON r.id=e.relay_node_id
- WHERE e.enabled=1 AND p.status='active' AND (e.relay_node_id IS NULL OR r.status='active') `
+ WHERE e.enabled=1 AND p.status='active' AND p.retiring_at=0 AND (e.relay_node_id IS NULL OR (r.status='active' AND r.retiring_at=0)) `
 
 func alpn(s string) []string {
 	var items []string
@@ -43,18 +43,37 @@ func alpn(s string) []string {
 	return items
 }
 
-func Config(ctx context.Context, q db.Querier, node, now int64) (State, string, error) {
+func emptyState(ctx context.Context, q db.Querier) (State, error) {
 	state := State{CoreType: "singbox", StatsListen: "127.0.0.1:10085", LogLevel: "warn", Inbounds: []db.Record{}}
 	secPol, err := CurrentSecurityPolicy(ctx, q)
 	if err != nil {
-		return state, "", err
+		return state, err
 	}
 	state.SecurityPolicy = secPol.NodeSecurityPolicy
-	var config, status string
-	if err := q.QueryRowContext(ctx, "SELECT base_config_json,status FROM nodes WHERE id=?", node).Scan(&config, &status); err != nil {
+	return state, nil
+}
+
+// EmptyConfigHash returns the config hash produced for a disabled or retiring node.
+func EmptyConfigHash(ctx context.Context, q db.Querier) (string, error) {
+	state, err := emptyState(ctx, q)
+	if err != nil {
+		return "", err
+	}
+	_, hash, err := hashState(state)
+	return hash, err
+}
+
+func Config(ctx context.Context, q db.Querier, node, now int64) (State, string, error) {
+	state, err := emptyState(ctx, q)
+	if err != nil {
 		return state, "", err
 	}
-	if status != "active" {
+	var config, status string
+	var retiringAt int64
+	if err := q.QueryRowContext(ctx, "SELECT base_config_json,status,retiring_at FROM nodes WHERE id=?", node).Scan(&config, &status, &retiringAt); err != nil {
+		return state, "", err
+	}
+	if status != "active" || retiringAt > 0 {
 		return hashState(state)
 	}
 	var base struct {

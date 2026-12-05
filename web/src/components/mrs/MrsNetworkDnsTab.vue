@@ -19,12 +19,38 @@ const emit = defineEmits<{
   'update:extraHosts': [value: MRSHostEntry[]]
 }>()
 const switches = { ipv6: 'IPv6', allow_lan: '允许局域网访问', unified_delay: '统一延迟', tcp_concurrent: '并发 TCP 连接' } as const
+const baseLogLevels = ['info', 'warning', 'error', 'debug', 'silent'] as const
+const baseCacheAlgorithms = ['arc', 'lru'] as const
+const dnsSwitches = [
+  { key: 'enable', label: '启用 DNS' },
+  { key: 'ipv6', label: 'IPv6 解析' },
+] as const
+const optionalDnsSwitches = [
+  { key: 'respect_rules', label: 'DNS 遵循分流规则 (respect-rules)' },
+  { key: 'prefer_h3', label: '优先 HTTP/3 (prefer-h3)' },
+  { key: 'use_hosts', label: '启用 Hosts (use-hosts)' },
+  { key: 'use_system_hosts', label: '启用系统 Hosts (use-system-hosts)' },
+  { key: 'rebind', label: 'DNS Rebind 检查 (rebind)' },
+] as const
 const nameLists = { default_nameserver: '引导 DNS', proxy_server_nameserver: '节点域名 DNS', nameserver: '常规 DNS', direct_nameserver: '直连域名 DNS' } as const
+const logLevels = computed(() => {
+  const current = props.basic?.log_level?.trim()
+  return current && !(baseLogLevels as readonly string[]).includes(current) ? [...baseLogLevels, current] : baseLogLevels
+})
+const cacheAlgorithms = computed(() => {
+  const current = props.dns?.cache_algorithm?.trim()
+  return current && !(baseCacheAlgorithms as readonly string[]).includes(current) ? [...baseCacheAlgorithms, current] : baseCacheAlgorithms
+})
 const policies = computed(() => (props.mode === 'user' ? props.extraNameserverPolicy : props.dns?.nameserver_policy) ?? [])
 const hosts = computed(() => (props.mode === 'user' ? props.extraHosts : props.dns?.hosts) ?? [])
 const filters = computed(() => (props.mode === 'user' ? props.extraFakeIpFilter : props.dns?.fake_ip_filter) ?? [])
 const input = (event: Event) => (event.target as HTMLInputElement).value
 const checked = (event: Event) => (event.target as HTMLInputElement).checked
+
+function optionalFlag(event: Event) {
+  const value = input(event)
+  return value === '' ? undefined : value === 'true'
+}
 
 function lines(event: Event) {
   const values = input(event).split(/\r?\n/)
@@ -62,6 +88,9 @@ function editHost(i: number, patch: Partial<MRSHostEntry>) {
       <header class="card-head"><h3 class="card-title"><Network :size="17" />网络设置</h3></header>
       <div class="fields">
         <label>混合端口<input type="number" min="1" max="65535" :value="basic.mixed_port" @input="updateBasic({ mixed_port: Number(input($event)) })"></label>
+        <label>日志级别<select :value="basic.log_level ?? ''" @change="updateBasic({ log_level: input($event) })">
+          <option value="">默认</option>
+          <option v-for="level in logLevels" :key="level" :value="level">{{ level }}</option></select></label>
         <div class="toggles span">
           <label v-for="(label, key) in switches" :key="key" class="check-row"><input type="checkbox" :checked="basic[key]" @change="updateBasic({ [key]: checked($event) })">{{ label }}</label>
         </div>
@@ -89,16 +118,25 @@ function editHost(i: number, patch: Partial<MRSHostEntry>) {
       <header class="card-head"><h3 class="card-title"><Globe2 :size="17" />{{ mode === 'global' ? 'DNS 设置' : '用户专属 DNS' }}</h3></header>
       <div v-if="mode === 'global' && dns" class="fields">
         <div class="toggles span">
-          <label class="check-row"><input type="checkbox" :checked="dns.enable" @change="updateDns({ enable: checked($event) })">启用 DNS</label>
-          <label class="check-row"><input type="checkbox" :checked="dns.ipv6" @change="updateDns({ ipv6: checked($event) })">IPv6 解析</label>
+          <label v-for="item in dnsSwitches" :key="item.key" class="check-row">
+            <input type="checkbox" :checked="Boolean(dns[item.key])" @change="updateDns({ [item.key]: checked($event) })">{{ item.label }}
+          </label>
         </div>
+        <label v-for="item in optionalDnsSwitches" :key="item.key">{{ item.label }}
+          <select :value="String(dns[item.key] ?? '')" @change="updateDns({ [item.key]: optionalFlag($event) })">
+            <option value="">客户端默认</option><option value="true">启用</option><option value="false">禁用</option>
+          </select>
+        </label>
         <label>监听地址<input :value="dns.listen" @input="updateDns({ listen: input($event) })"></label>
         <label>增强模式<select :value="dns.enhanced_mode" @change="updateDns({ enhanced_mode: input($event) as MRSDnsConfig['enhanced_mode'] })">
-          <option v-for="value in new Set(['fake-ip','redir-host', dns.enhanced_mode])" :key="value">{{ value }}</option></select></label>
+          <option v-for="value in new Set(['fake-ip','redir-host', ...(dns.enhanced_mode ? [dns.enhanced_mode] : [])])" :key="value">{{ value }}</option></select></label>
+        <label>缓存算法 (cache-algorithm)<select :value="dns.cache_algorithm ?? ''" @change="updateDns({ cache_algorithm: input($event) })">
+          <option value="">默认</option>
+          <option v-for="algo in cacheAlgorithms" :key="algo" :value="algo">{{ algo }}</option></select></label>
         <label>IPv4 Fake-IP 网段<input :value="dns.fake_ip_range" @input="updateDns({ fake_ip_range: input($event) })"></label>
         <label>IPv6 Fake-IP 网段<input :value="dns.fake_ip_range6" @input="updateDns({ fake_ip_range6: input($event) })"></label>
         <label>Fake-IP 过滤模式<select :value="dns.fake_ip_filter_mode" @change="updateDns({ fake_ip_filter_mode: input($event) as MRSDnsConfig['fake_ip_filter_mode'] })">
-          <option v-for="value in new Set(['rule','blacklist','whitelist', dns.fake_ip_filter_mode])" :key="value">{{ value }}</option></select></label>
+          <option v-for="value in new Set(['rule','blacklist','whitelist', ...(dns.fake_ip_filter_mode ? [dns.fake_ip_filter_mode] : [])])" :key="value">{{ value }}</option></select></label>
         <label v-for="(label, key) in nameLists" :key="key">{{ label }}（每行一项）
           <textarea class="mono" rows="3" spellcheck="false" :value="dns[key]?.join('\n')" @input="updateDns({ [key]: lines($event) })" @change="updateDns({ [key]: lines($event) })" /></label>
       </div>
@@ -126,8 +164,9 @@ function editHost(i: number, patch: Partial<MRSHostEntry>) {
 </template>
 
 <style scoped>
-.network { display: grid; min-width: 0; gap: 14px; }
-.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 12px; }
+.network { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 14px; }
+.panel { min-width: 0; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 12px; min-width: 0; }
 .span { grid-column: 1 / -1; }
 fieldset { border: 0; border-top: 1px solid var(--line); padding: 10px 0 0; margin: 20px 0 0; min-width: 0; }
 legend { padding-right: 10px; font-size: 13px; font-weight: 650; color: var(--ink); }

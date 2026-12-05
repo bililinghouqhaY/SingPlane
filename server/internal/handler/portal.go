@@ -1,9 +1,11 @@
 package handler
 
 import (
+	"bytes"
 	"database/sql"
 	"errors"
 	"github.com/go-chi/chi/v5"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -33,8 +35,21 @@ func (a *API) initLogin(w http.ResponseWriter, r *http.Request) (any, error) {
 
 type portalAction func(*http.Request, *sql.Tx, *auth.Member) (any, error)
 
+const maxPortalBodyBytes = 64 << 10
+
 func (a *API) portal(action portalAction) http.HandlerFunc {
-	return wrap(func(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return wrap(func(w http.ResponseWriter, r *http.Request) (any, error) {
+		if a.auth.SessionID(r, true) == "" {
+			return nil, auth.ErrCredentials
+		}
+		if r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			r.Body = &limitedRequestBody{ReadCloser: http.MaxBytesReader(w, r.Body, maxPortalBodyBytes)}
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				return nil, bodyDecodeError(err, "invalid request body")
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
 		tx, err := a.db.BeginTx(r.Context(), nil)
 		if err != nil {
 			return nil, err
@@ -76,16 +91,19 @@ func subscriptionURLs(r *http.Request, q db.Querier, userID any, expectedUID str
 	if err != nil {
 		return nil, err
 	}
-	return db.Record{"sub_url": links["sub_url"], "mrs_url": links["mrs_url"], "mrs_enabled": links["mrs_enabled"]}, nil
+	return db.Record{"sub_url": links["sub_url"], "sub_enabled": links["sub_enabled"], "mrs_url": links["mrs_url"], "mrs_enabled": links["mrs_enabled"]}, nil
 }
 
 func memberSubscriptionLinks(r *http.Request, q db.Querier, userID any, expectedUID string) (db.Record, error) {
 	var uid, subToken, mrsToken, host, baseURL string
-	var enabled bool
-	err := q.QueryRowContext(r.Context(), `SELECT u.uid,u.sub_token,u.mrs_token,COALESCE(m.enabled,1),
+	var subEnabled, mrsEnabled bool
+	err := q.QueryRowContext(r.Context(), `SELECT u.uid,u.sub_token,u.mrs_token,COALESCE(s.enabled,1),COALESCE(m.enabled,1),
 	COALESCE((SELECT value FROM system_settings WHERE key='sub_domain'),''),
 	COALESCE((SELECT value FROM system_settings WHERE key='sub_base_url'),'')
-	FROM users u LEFT JOIN user_mrs_configs m ON u.id=m.user_id WHERE u.id=?`, userID).Scan(&uid, &subToken, &mrsToken, &enabled, &host, &baseURL)
+	FROM users u
+	LEFT JOIN user_sub_configs s ON u.id=s.user_id
+	LEFT JOIN user_mrs_configs m ON u.id=m.user_id
+	WHERE u.id=?`, userID).Scan(&uid, &subToken, &mrsToken, &subEnabled, &mrsEnabled, &host, &baseURL)
 	if err != nil {
 		return nil, err
 	}
@@ -93,13 +111,17 @@ func memberSubscriptionLinks(r *http.Request, q db.Querier, userID any, expected
 		return nil, apiError{409, "user identity has changed"}
 	}
 	host = subscriptionHost(host, baseURL, r.Host)
-	mrs := mrsURL(host, mrsToken, enabled)
-	links := db.Record{"mrs_url": mrs, "mrs_enabled": enabled, "mrs_clash_import_url": ""}
+	mrs := mrsURL(host, mrsToken, mrsEnabled)
+	links := db.Record{"sub_enabled": subEnabled, "mrs_url": mrs, "mrs_enabled": mrsEnabled, "mrs_clash_import_url": ""}
 	if mrs != "" {
 		links["mrs_clash_import_url"] = "clash://install-config?url=" + url.QueryEscape(mrs)
 	}
 	for key, value := range service.BuildSubscriptionLinks("https://"+host, subToken) {
-		links[key] = value
+		if subEnabled {
+			links[key] = value
+		} else {
+			links[key] = ""
+		}
 	}
 	return links, nil
 }

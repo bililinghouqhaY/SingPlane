@@ -3,9 +3,14 @@ package service_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +19,7 @@ import (
 	"strings"
 	"testing"
 
+	"gopkg.in/yaml.v3"
 	"singplane/server/internal/service"
 )
 
@@ -165,6 +171,30 @@ func TestSubFormatAccess(t *testing.T) {
 			}
 		}
 	}
+	// Disabling user_sub_configs must reject ALL standard formats (primary and legacy tokens)
+	// while keeping MRS independently enabled.
+	execSQL(t, d, "INSERT INTO user_sub_configs(user_id,enabled,mode,node_prefix,config_json) VALUES(1,0,'inherit','','{}')")
+	for _, format := range []string{"mihomo", "singbox", "uri", "base64"} {
+		for _, token := range []string{"sub1", "ok"} {
+			result, err := service.SubscriptionFormatted(ctx, d, token, format, 0)
+			if !errors.Is(err, service.ErrSubscription) || len(result.Body) != 0 {
+				t.Fatalf("disabled standard sub accepted %s / %s: err=%v len=%d", format, token, err, len(result.Body))
+			}
+		}
+	}
+	if sub, err := service.MRSFor(ctx, d, "mrs", 0); err != nil || len(sub.YAML) == 0 {
+		t.Fatalf("disabling standard sub should not disable MRS: err=%v len=%d", err, len(sub.YAML))
+	}
+	// Conversely, disabling MRS must not disable standard subscriptions.
+	execSQL(t, d, "UPDATE user_sub_configs SET enabled=1 WHERE user_id=1; INSERT INTO user_mrs_configs(user_id,enabled,mode,node_prefix,config_json) VALUES(1,0,'inherit','SingPlane','{}')")
+	if _, err := service.MRSFor(ctx, d, "mrs", 0); !errors.Is(err, service.ErrSubscription) {
+		t.Fatalf("disabled MRS accepted: %v", err)
+	}
+	for _, format := range []string{"mihomo", "singbox", "uri", "base64"} {
+		if result, err := service.SubscriptionFormatted(ctx, d, "sub1", format, 0); err != nil || len(result.Body) == 0 {
+			t.Fatalf("disabling MRS should not disable %s: err=%v len=%d", format, err, len(result.Body))
+		}
+	}
 	execSQL(t, d, "UPDATE users SET status='disabled'")
 	if _, err := service.SubscriptionFormatted(ctx, d, "ok", "uri", 0); !errors.Is(err, service.ErrSubscription) {
 		t.Fatalf("disabled legacy token: %v", err)
@@ -173,6 +203,7 @@ func TestSubFormatAccess(t *testing.T) {
 
 func TestSubFormatAnyTLS(t *testing.T) {
 	d := fixture(t)
+	ctx := context.Background()
 	// Exercise format generation independently of the endpoint schema migration.
 	execSQL(t, d, `PRAGMA ignore_check_constraints=ON; UPDATE endpoints SET protocol='anytls',tls_alpn='["h2"]'; PRAGMA ignore_check_constraints=OFF`)
 	if integer(t, d, "SELECT count(*) FROM pragma_table_info('users') WHERE name='anytls_password'") == 0 {
@@ -184,25 +215,125 @@ func TestSubFormatAnyTLS(t *testing.T) {
 		if want == "" {
 			want = "secret1"
 		}
-		result, err := service.SubscriptionFormatted(context.Background(), d, "sub1", "uri", 10)
+		result, err := service.SubscriptionFormatted(ctx, d, "sub1", "uri", 10)
 		if err != nil {
 			t.Fatal(err)
 		}
 		u, err := url.Parse(string(result.Body))
-		if err != nil || u.Scheme != "anytls" || u.User.Username() != want || u.Query().Get("alpn") != "h2" {
-			t.Fatal("AnyTLS URI", err)
+		if err != nil || u.Scheme != "anytls" || u.User.Username() != want || u.Query().Get("alpn") != "h2" || u.Query().Get("insecure") != "" {
+			t.Fatalf("AnyTLS URI = %q, err=%v", string(result.Body), err)
 		}
-		result, err = service.SubscriptionFormatted(context.Background(), d, "sub1", "singbox", 10)
+		result, err = service.SubscriptionFormatted(ctx, d, "sub1", "singbox", 10)
 		var config struct {
 			Outbounds []struct {
 				Type, Password string
 				IdleTimeout    string `json:"idle_session_timeout"`
+				TLS            struct {
+					Insecure    bool   `json:"insecure"`
+					Certificate string `json:"certificate"`
+				} `json:"tls"`
 			}
 		}
 		if err != nil || json.Unmarshal(result.Body, &config) != nil || len(config.Outbounds) != 4 ||
-			config.Outbounds[2].Type != "anytls" || config.Outbounds[2].Password != want || config.Outbounds[2].IdleTimeout != "30s" {
-			t.Fatal("AnyTLS outbound", err)
+			config.Outbounds[2].Type != "anytls" || config.Outbounds[2].Password != want || config.Outbounds[2].IdleTimeout != "30s" ||
+			config.Outbounds[2].TLS.Insecure || config.Outbounds[2].TLS.Certificate != "" {
+			t.Fatalf("AnyTLS outbound = %s, err=%v", result.Body, err)
 		}
+	}
+
+	// Non-pinned CA cert with skip_cert_verify=1 emits insecure=1 across formats.
+	execSQL(t, d, "UPDATE endpoints SET tls_cert_pem='', skip_cert_verify=1 WHERE id=1")
+	uriRes, err := service.SubscriptionFormatted(ctx, d, "sub1", "uri", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(string(uriRes.Body))
+	if err != nil || u.Scheme != "anytls" || u.Query().Get("insecure") != "1" {
+		t.Fatalf("non-pinned skip_cert_verify=1 URI = %q, err=%v", string(uriRes.Body), err)
+	}
+	b64Res, err := service.SubscriptionFormatted(ctx, d, "sub1", "base64", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(string(b64Res.Body))
+	if err != nil || !bytes.Equal(decoded, uriRes.Body) {
+		t.Fatalf("non-pinned base64 mismatch: %q vs %q (%v)", decoded, uriRes.Body, err)
+	}
+
+	// Pinned certificate: omit from URI/base64 (never downgrade to insecure=1), keep pinned in Mihomo and sing-box.
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	certRaw := srv.Certificate().Raw
+	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certRaw}))
+	wantDigest := sha256.Sum256(certRaw)
+	wantFP := hex.EncodeToString(wantDigest[:])
+
+	for _, skipVerify := range []int{1, 0} {
+		execSQL(t, d, "UPDATE endpoints SET tls_cert_pem=?, skip_cert_verify=? WHERE id=1", certPEM, skipVerify)
+		// When pinned AnyTLS is the only endpoint, URI and base64 must be empty and never contain insecure=1.
+		for _, format := range []string{"uri", "base64"} {
+			res, err := service.SubscriptionFormatted(ctx, d, "sub1", format, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(res.Body) != 0 {
+				t.Fatalf("pinned AnyTLS (skip_cert_verify=%d) should be omitted from %s, got %q", skipVerify, format, string(res.Body))
+			}
+		}
+		// Mihomo must keep the endpoint with SHA256 fingerprint and skip-cert-verify: false.
+		mihomoRes, err := service.SubscriptionFormatted(ctx, d, "sub1", "mihomo", 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			Proxies []map[string]any `yaml:"proxies"`
+		}
+		if err := yaml.Unmarshal(mihomoRes.Body, &doc); err != nil {
+			t.Fatal(err)
+		}
+		if len(doc.Proxies) != 1 || doc.Proxies[0]["type"] != "anytls" || doc.Proxies[0]["fingerprint"] != wantFP || doc.Proxies[0]["skip-cert-verify"] != false {
+			t.Fatalf("pinned AnyTLS Mihomo proxy mismatch (skip_cert_verify=%d): %#v", skipVerify, doc.Proxies)
+		}
+		// sing-box must keep the endpoint with embedded certificate and insecure: false.
+		sbRes, err := service.SubscriptionFormatted(ctx, d, "sub1", "singbox", 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sb struct {
+			Outbounds []struct {
+				Type string `json:"type"`
+				TLS  struct {
+					Insecure    bool   `json:"insecure"`
+					Certificate string `json:"certificate"`
+				} `json:"tls"`
+			} `json:"outbounds"`
+		}
+		if err := json.Unmarshal(sbRes.Body, &sb); err != nil {
+			t.Fatal(err)
+		}
+		if len(sb.Outbounds) != 4 || sb.Outbounds[2].Type != "anytls" || sb.Outbounds[2].TLS.Insecure || sb.Outbounds[2].TLS.Certificate != certPEM {
+			t.Fatalf("pinned AnyTLS sing-box outbound mismatch (skip_cert_verify=%d): %s", skipVerify, sbRes.Body)
+		}
+	}
+
+	// Alongside a regular VLESS endpoint, URI/base64 includes only the VLESS endpoint without blank lines.
+	execSQL(t, d, "UPDATE endpoints SET tls_cert_pem=?, skip_cert_verify=1 WHERE id=1", certPEM)
+	execSQL(t, d, `INSERT INTO endpoints(id,name,protocol,physical_node_id,inbound_tag,tag_suffix,listen_port,client_host,client_port,tls_sni,reality_public_key,reality_private_key,reality_short_id,reality_handshake_server,allow_gold,sort_order)
+		VALUES(2,'VLESS Direct','vless',1,'v-dir','vdir',10443,'v.example',443,'sni.example','pub','priv','01','sni.example',1,200)`)
+	uriMixed, err := service.SubscriptionFormatted(ctx, d, "sub1", "uri", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := string(uriMixed.Body); !strings.HasPrefix(s, "vless://") || strings.Contains(s, "\n") || strings.Contains(s, "anytls://") || strings.Contains(s, "insecure=1") {
+		t.Fatalf("mixed URI should contain only VLESS endpoint: %q", s)
+	}
+	b64Mixed, err := service.SubscriptionFormatted(ctx, d, "sub1", "base64", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decodedMixed, err := base64.StdEncoding.DecodeString(string(b64Mixed.Body))
+	if err != nil || !bytes.Equal(decodedMixed, uriMixed.Body) {
+		t.Fatalf("mixed base64 did not match URI: %q vs %q (%v)", decodedMixed, uriMixed.Body, err)
 	}
 }
 

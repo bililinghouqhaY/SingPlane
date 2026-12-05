@@ -6,6 +6,7 @@ import { isHttpsProviderUrl, mergeByName, reorderByName } from '../../lib/mrs'
 import { useSecretLifetime } from '../../lib/secrets'
 
 const props = defineProps<{
+  variant?: 'mrs' | 'sub'
   mode: 'global' | 'user'
   builtinProvider?: MRSBuiltinProvider
   nodePrefix?: string
@@ -199,17 +200,21 @@ function addProxy() {
 <template>
   <div class="providers">
     <section class="glass panel">
-      <header class="card-head"><h3 class="card-title"><Rss :size="17" />SingPlane 订阅源</h3></header>
+      <header class="card-head"><h3 class="card-title"><Rss :size="17" />{{ variant === 'sub' ? 'SingPlane 内联节点' : 'SingPlane 订阅源' }}</h3></header>
       <div v-if="mode === 'global' && builtinProvider" class="fields">
-        <label class="check-row span"><input type="checkbox" :checked="builtinProvider.enabled" @change="updateGlobal({ enabled: checked($event) })">启用订阅源</label>
-        <label>名称<input :value="builtinProvider.name" placeholder="singplane_nodes" @input="updateGlobal({ name: textValue($event) })"></label>
-        <label>节点前缀<input :value="builtinProvider.prefix" placeholder="SingPlane" @input="updateGlobal({ prefix: textValue($event) })"></label>
-        <label>更新间隔（秒）<input type="number" min="1" :value="builtinProvider.interval" @input="updateGlobal({ interval: Number(textValue($event)) })"></label>
-        <label>下载代理<input :value="builtinProvider.proxy" @input="updateGlobal({ proxy: textValue($event) })"></label>
-        <label>健康检查地址（HTTPS）<input type="url" :value="builtinProvider.health_check_url"
-          :aria-invalid="!!builtinProvider.health_check_url && !isHttpsProviderUrl(builtinProvider.health_check_url)"
-          @input="updateGlobal({ health_check_url: textValue($event) })"></label>
-        <label>检查间隔（秒）<input type="number" min="1" :value="builtinProvider.health_check_interval" @input="updateGlobal({ health_check_interval: Number(textValue($event)) })"></label>
+        <label class="check-row span"><input type="checkbox" :checked="builtinProvider.enabled" @change="updateGlobal({ enabled: checked($event) })">{{ variant === 'sub' ? '在标准订阅中嵌入用户的 SingPlane 线路节点' : '启用订阅源' }}</label>
+        <template v-if="variant !== 'sub'">
+          <label>名称<input :value="builtinProvider.name" placeholder="singplane_nodes" @input="updateGlobal({ name: textValue($event) })"></label>
+        </template>
+        <label>节点前缀<input :value="builtinProvider.prefix" :placeholder="variant === 'sub' ? '留空则保持原线路名称' : 'SingPlane'" @input="updateGlobal({ prefix: textValue($event) })"></label>
+        <template v-if="variant !== 'sub'">
+          <label>更新间隔（秒）<input type="number" min="1" :value="builtinProvider.interval" @input="updateGlobal({ interval: Number(textValue($event)) })"></label>
+          <label>下载代理<input :value="builtinProvider.proxy" @input="updateGlobal({ proxy: textValue($event) })"></label>
+          <label>健康检查地址（HTTPS）<input type="url" :value="builtinProvider.health_check_url"
+            :aria-invalid="!!builtinProvider.health_check_url && !isHttpsProviderUrl(builtinProvider.health_check_url)"
+            @input="updateGlobal({ health_check_url: textValue($event) })"></label>
+          <label>检查间隔（秒）<input type="number" min="1" :value="builtinProvider.health_check_interval" @input="updateGlobal({ health_check_interval: Number(textValue($event)) })"></label>
+        </template>
       </div>
       <label v-else-if="mode === 'user'">此用户的节点前缀<input :value="nodePrefix" placeholder="继承全局前缀" @input="emit('update:nodePrefix', textValue($event))"></label>
     </section>
@@ -321,7 +326,9 @@ function addProxy() {
 </template>
 
 <style scoped>
-.providers, .entry { display: grid; gap: 14px; min-width: 0; }
+.providers, .entry { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; min-width: 0; }
+.panel { min-width: 0; max-width: 100%; }
+.card-head > div { min-width: 0; }
 .head-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .hint { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
 .inherited-list { display: grid; gap: 10px; margin-bottom: 12px; }

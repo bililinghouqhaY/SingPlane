@@ -1,6 +1,6 @@
 # 用 Docker Compose 部署 SingPlane
 
-以下命令在项目根目录的 Linux shell 中运行，需要 Docker Engine 和 Compose v2。部署 v1.1.0 时先检出对应发行标签。Compose 默认以 `1.1.0` 构建并标记镜像，已有 `.env` 中的 `SINGPLANE_VERSION` 会覆盖此默认值。容器以 UID/GID 10001 运行，SQLite 数据库和初始恢复令牌保存在命名卷 `singplane_data`。
+以下命令在项目根目录的 Linux shell 中运行，需要 Docker Engine 和 Compose v2。部署 v1.2.0 时先检出对应发行标签。Compose 默认以 `1.2.0` 构建并标记镜像，已有 `.env` 中的 `SINGPLANE_VERSION` 会覆盖此默认值。容器以 UID/GID 10001 运行，SQLite 数据库和初始恢复令牌保存在命名卷 `singplane_data`。
 
 ## 单机启动或接入已有 Nginx
 

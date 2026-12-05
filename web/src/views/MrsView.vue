@@ -18,16 +18,21 @@ import { fetchMrsDraft } from '../lib/mrsDraft'
 import { useSecretLifetime } from '../lib/secrets'
 import type { MRSConfig, MRSGlobalResponse, MRSPreviewResponse, MRSUserDetailResponse, UserMRSOverride, UserMRSSummary } from '../types'
 
+const props = withDefaults(defineProps<{ variant?: 'mrs' | 'sub' }>(), { variant: 'mrs' })
+const isSub = computed(() => props.variant === 'sub')
+const apiBase = computed(() => isSub.value ? 'admin/sub-config' : 'admin/mrs')
+const usersResource = computed(() => isSub.value ? 'sub-config/users' : 'mrs/users')
+const studioName = computed(() => isSub.value ? '标准订阅' : 'MRS')
 const modes = [{ id: 'inherit', label: '继承全局' }, { id: 'custom', label: '完全独立' }] as const
-const tabs = [
-  ['providers', '订阅源与节点'], ['groups', '策略组'], ['rules', '分流规则'],
-  ['ruleProviders', 'MRS 规则集'], ['network', 'DNS / 网络覆写'],
-] as const
-const tab = ref<typeof tabs[number][0]>('providers')
+const tabs = computed(() => [
+  ['providers', isSub.value ? '节点与订阅源' : '订阅源与节点'], ['groups', '策略组'], ['rules', '分流规则'],
+  ['ruleProviders', isSub.value ? '规则集' : 'MRS 规则集'], ['network', 'DNS / 网络覆写'],
+] as const)
+const tab = ref<'providers' | 'groups' | 'rules' | 'ruleProviders' | 'network'>('providers')
 const scope = ref<'global' | 'user'>('global')
 const { busy, run } = useAction()
 function saveSnapshot() {
-  return run(async () => { await createBackupSnapshot('MRS 快照', 'mrs') }, '已为服务端 MRS 配置保存快照')
+  return run(async () => { await createBackupSnapshot(studioName.value + ' 快照', props.variant) }, '已为服务端订阅配置保存快照')
 }
 const savedConfig = ref<MRSConfig>()
 const savedGlobal = ref('')
@@ -37,7 +42,7 @@ function cloneConfig(config: MRSConfig): MRSConfig {
   return JSON.parse(JSON.stringify(config))
 }
 const { data: global, loading, error, load } = useResource(async () => {
-  const value = await api<MRSGlobalResponse>('admin/mrs/global')
+  const value = await api<MRSGlobalResponse>(apiBase.value + '/global')
   value.config = explicitRuleUrls(value.config)
   savedConfig.value = cloneConfig(value.config)
   savedGlobal.value = globalSnapshot(value)
@@ -45,7 +50,7 @@ const { data: global, loading, error, load } = useResource(async () => {
   return value
 }, null)
 const { data: users, loading: loadingUsers, error: usersError, load: loadUsers } =
-  useResource(async () => (await items<UserMRSSummary>('mrs/users')).map(({
+  useResource(async () => (await items<UserMRSSummary>(usersResource.value)).map(({
     user_id, uid, username, enabled, mode, node_prefix, tier, status,
     extra_providers_count, extra_proxies_count, extra_rules_count, extra_groups_count,
   }) => ({
@@ -65,12 +70,15 @@ const userError = ref('')
 const linkVersion = ref(0)
 function rotateMrsLink() {
   const profile = selectedSummary.value
-  if (!profile?.uid || !window.confirm('为「' + profile.username + '」轮换 MRS 聚合订阅链接？旧 MRS 链接将失效，标准订阅链接保持不变。')) return
+  const confirmMsg = isSub.value
+    ? '为「' + profile?.username + '」轮换标准订阅链接？旧标准订阅链接将失效，MRS 链接保持不变。'
+    : '为「' + profile?.username + '」轮换 MRS 聚合订阅链接？旧 MRS 链接将失效，标准订阅链接保持不变。'
+  if (!profile?.uid || !window.confirm(confirmMsg)) return
   return run(async () => {
-    await api('admin/users/' + profile.user_id + '/rotate-token', 'POST', { scope: 'mrs', expected_uid: profile.uid })
+    await api('admin/users/' + profile.user_id + '/rotate-token', 'POST', { scope: isSub.value ? 'sub' : 'mrs', expected_uid: profile.uid })
     linkVersion.value++
     await loadUsers()
-  }, 'MRS 订阅链接已轮换')
+  }, studioName.value + ' 订阅链接已轮换')
 }
 let detailRequest = 0
 async function selectUser(id: number, reload = false) {
@@ -82,7 +90,7 @@ async function selectUser(id: number, reload = false) {
   loadingUser.value = reload || drafts[id]?.uid !== summary.uid
   if (!loadingUser.value) return
   try {
-    const value = await fetchMrsDraft(id, summary.uid)
+    const value = await fetchMrsDraft(id, summary.uid, props.variant)
     if (request === detailRequest) {
       drafts[id] = value
       savedUsers[value.uid] = JSON.stringify(userPayload(drafts[id]))
@@ -116,14 +124,18 @@ const counts = computed(() => {
   const config = full.value
   const overlay = inherited.value
   const dns = config?.dns
+  const dnsCount = dns
+    ? (dns.fake_ip_filter ?? []).length + (dns.nameserver_policy ?? []).length + (dns.hosts ?? []).length +
+      (dns.default_nameserver ?? []).length + (dns.proxy_server_nameserver ?? []).length +
+      (dns.nameserver ?? []).length + (dns.direct_nameserver ?? []).length
+    : (overlay?.extra_fake_ip_filter ?? []).length + (overlay?.extra_nameserver_policy ?? []).length + (overlay?.extra_hosts ?? []).length
   return {
     providers: (config?.builtin_provider ? 1 : 0) + (config?.proxy_providers ?? overlay?.proxy_providers ?? []).length +
       (config?.custom_proxies ?? overlay?.custom_proxies ?? []).length,
     groups: (config?.proxy_groups ?? overlay?.extra_groups ?? []).length,
     rules: (config?.rules ?? overlay?.extra_rules ?? []).length,
     ruleProviders: (config?.rule_providers ?? overlay?.extra_rule_providers ?? []).length,
-    network: (dns?.fake_ip_filter ?? overlay?.extra_fake_ip_filter ?? []).length +
-      (dns?.nameserver_policy ?? overlay?.extra_nameserver_policy ?? []).length + (dns?.hosts ?? overlay?.extra_hosts ?? []).length,
+    network: dnsCount,
   }
 })
 const urlError = computed(() => {
@@ -133,20 +145,24 @@ const urlError = computed(() => {
 })
 const groupNames = computed(() => {
   const overlay = inherited.value
-  const groups = full.value?.proxy_groups ?? reorderByName(
-    mergeByName(savedConfig.value?.proxy_groups ?? [], overlay?.extra_groups ?? [], g => g.name),
-    overlay?.group_order,
-    g => g.name,
-  ).filter(group => !overlay?.disabled_groups?.includes(group.name))
+  const groups = full.value
+    ? (full.value.proxy_groups ?? [])
+    : reorderByName(
+        mergeByName(savedConfig.value?.proxy_groups ?? [], overlay?.extra_groups ?? [], g => g.name),
+        overlay?.group_order,
+        g => g.name,
+      ).filter(group => !overlay?.disabled_groups?.includes(group.name))
   return [...new Set(groups.filter(g => g.enabled).map(g => g.name))]
 })
 const customProxyNames = computed(() => {
   const overlay = inherited.value
-  const proxies = full.value?.custom_proxies ?? reorderByName(
-    mergeByName(savedConfig.value?.custom_proxies ?? [], overlay?.custom_proxies ?? [], p => p.name),
-    overlay?.custom_proxy_order,
-    p => p.name,
-  ).filter(p => !overlay?.disabled_custom_proxies?.includes(p.name))
+  const proxies = full.value
+    ? (full.value.custom_proxies ?? [])
+    : reorderByName(
+        mergeByName(savedConfig.value?.custom_proxies ?? [], overlay?.custom_proxies ?? [], p => p.name),
+        overlay?.custom_proxy_order,
+        p => p.name,
+      ).filter(p => !overlay?.disabled_custom_proxies?.includes(p.name))
   return [...new Set(proxies.filter(p => p.enabled && p.name).map(p => p.name))]
 })
 const providerNames = computed(() => {
@@ -157,7 +173,7 @@ const providerNames = computed(() => {
       .filter(p => !overlay.disabled_providers?.includes(p.name))
     : (config?.proxy_providers ?? [])
   const names = merged.filter(p => p.enabled).map(p => p.name)
-  if (config?.builtin_provider.enabled) names.unshift(config.builtin_provider.name)
+  if (!isSub.value && config?.builtin_provider?.enabled) names.unshift(config.builtin_provider.name)
   return [...new Set(names)]
 })
 function userPayload(profile: MRSUserDetailResponse) {
@@ -220,7 +236,7 @@ function save() {
     if (scope.value === 'global' && global.value) {
       const draft = global.value
       try {
-        const result = await api<{ updated_at: number }>('admin/mrs/global', 'PUT', {
+        const result = await api<{ updated_at: number }>(apiBase.value + '/global', 'PUT', {
           expected_updated_at: draft.updated_at, config: draft.config, ...panelRouting(draft),
         })
         draft.updated_at = result.updated_at
@@ -231,14 +247,14 @@ function save() {
       }
       savedConfig.value = cloneConfig(draft.config)
       savedGlobal.value = globalSnapshot(draft)
-      notify('全局模板已保存')
+      notify('全局' + studioName.value + '模板已保存')
     } else if (user.value) {
       const profile = user.value
       try {
-        const live = (await items<UserMRSSummary>('mrs/users')).find(row => row.user_id === profile.user_id)
+        const live = (await items<UserMRSSummary>(usersResource.value)).find(row => row.user_id === profile.user_id)
         if (!live || live.uid !== profile.uid) throw new ApiError(409, '用户已变更')
         const enabled = live.status !== 'disabled' && profile.enabled
-        const result = await api<{ updated_at: number }>('admin/mrs/users/' + profile.user_id + '?expected_uid=' + encodeURIComponent(profile.uid), 'PUT', {
+        const result = await api<{ updated_at: number }>(apiBase.value + '/users/' + profile.user_id + '?expected_uid=' + encodeURIComponent(profile.uid), 'PUT', {
           ...userPayload(profile), enabled, expected_uid: profile.uid, expected_updated_at: profile.updated_at,
         })
         profile.updated_at = result.updated_at
@@ -281,7 +297,7 @@ function importYaml() {
     const yamlError = templateProviderError(yamlInput.value)
     if (yamlError) throw new Error(yamlError)
     try {
-      const result = await importMrsYaml(yamlInput.value)
+      const result = await importMrsYaml(yamlInput.value, props.variant)
       if (!current()) return
       const { proxy_providers, rule_providers, builtin_provider } = result.config
       const error = providerError(proxy_providers ?? [], rule_providers ?? [], builtin_provider)
@@ -321,7 +337,7 @@ async function showPreview() {
     const draft = scope.value === 'user' && profile
       ? { user_id: profile.user_id, expected_uid: profile.uid, mode: profile.mode, node_prefix: profile.node_prefix, user_override: userPayload(profile).override }
       : { global_config: global.value.config, ...panelRouting(global.value) }
-    const result = await previewMrs(draft)
+    const result = await previewMrs(draft, props.variant)
     if (request === previewRequest) preview.value = { stats: result.stats, yaml: redactPreviewYaml(result.yaml), warnings: (result.warnings ?? []).map(redactPreviewText) }
   } catch (e) {
     if (request === previewRequest) previewError.value = redactPreviewText(errorText(e))
@@ -333,16 +349,17 @@ async function showPreview() {
 
 <template>
   <LoadState :loading="loading" :error="error" @retry="load">
-    <fieldset v-if="global" class="mrs-studio" :disabled="busy" aria-label="MRS 配置工作区">
+    <fieldset v-if="global" class="mrs-fieldset" :disabled="busy" :aria-label="studioName + ' 配置工作区'">
+      <div class="mrs-studio">
       <MrsScopeNav :users="users" :drafts="drafts" :selected-uid="selectedSummary?.uid" :global-active="scope === 'global'"
         :loading="loadingUsers" :error="usersError" @select="switchScope" @retry="loadUsers" />
       <div class="workspace">
         <header class="workspace-head glass">
           <div class="action-bar">
-            <h1>{{ scope === 'global' ? '全局默认模板' : '用户：' + (selectedSummary?.username ?? '用户已变更') }}</h1>
+            <h1>{{ scope === 'global' ? (isSub ? '标准订阅 · 全局默认模板' : 'MRS · 全局默认模板') : '用户：' + (selectedSummary?.username ?? '用户已变更') }}</h1>
             <div v-if="scope === 'global' || (user && !loadingUser && !userError)" class="actions">
               <button v-if="scope === 'global'" class="btn mini" @click="importOpen = true"><FileUp :size="15" />导入 YAML</button>
-              <button class="btn mini" title="为服务端已保存的 MRS 配置创建快照" @click="saveSnapshot"><Archive :size="15" />保存快照</button>
+              <button class="btn mini" title="为服务端已保存的订阅配置创建快照" @click="saveSnapshot"><Archive :size="15" />保存快照</button>
               <button v-if="inherited" class="btn mini" :disabled="users.length < 2 || ruleEditor?.pending" @click="cloneOpen = true"><Copy :size="15" />从其他用户复制</button>
               <button class="btn mini" :disabled="!!urlError || ruleEditor?.pending" @click="showPreview"><Eye :size="15" />实时预览</button>
               <button class="btn mini primary" :title="dirty || ruleEditor?.pending ? '当前有未保存的修改' : '保存当前配置'"
@@ -359,8 +376,9 @@ async function showPreview() {
                 @click="user.mode !== option.id && canLeaveText() && (user.mode = option.id)">{{ option.label }}</button>
             </div>
             <div v-if="selectedSummary?.enabled && selectedSummary.status === 'active'" class="link-actions">
-              <SubscriptionLink :key="user.uid + '-' + linkVersion" :label="user.username + ' 的 MRS 链接'" :user-id="user.user_id" :uid="user.uid" kind="mrs" />
-              <button class="icon" title="轮换 MRS 链接" aria-label="轮换 MRS 链接" @click="rotateMrsLink"><RotateCw :size="15" /></button>
+              <SubscriptionLink :key="user.uid + '-' + linkVersion" :label="user.username + (isSub ? ' 的标准订阅链接' : ' 的 MRS 链接')"
+                :user-id="user.user_id" :uid="user.uid" :kind="isSub ? 'standard' : 'mrs'" />
+              <button class="icon" :title="'轮换' + studioName + '链接'" :aria-label="'轮换' + studioName + '链接'" @click="rotateMrsLink"><RotateCw :size="15" /></button>
             </div>
           </div>
           <div class="studio-tabs" role="group" aria-label="配置分类">
@@ -400,7 +418,7 @@ async function showPreview() {
                 此用户的 SingPlane 节点前缀<input v-model="user.node_prefix" />
               </label>
               <template v-if="full">
-                <MrsProvidersTab v-if="tab === 'providers'" mode="global" v-model:builtin-provider="full.builtin_provider"
+                <MrsProvidersTab v-if="tab === 'providers'" :variant="variant" mode="global" v-model:builtin-provider="full.builtin_provider"
                   v-model:proxy-providers="full.proxy_providers" v-model:custom-proxies="full.custom_proxies" />
                 <MrsGroupsTab v-else-if="tab === 'groups'" mode="global" v-model:groups="full.proxy_groups"
                   :available-group-names="groupNames" :available-provider-names="providerNames" :available-proxy-names="customProxyNames" />
@@ -409,7 +427,7 @@ async function showPreview() {
                 <MrsNetworkDnsTab v-else mode="global" v-model:basic="full.basic" v-model:dns="full.dns" />
               </template>
               <template v-else-if="inherited && user && savedConfig">
-                <MrsProvidersTab v-if="tab === 'providers'" mode="user" v-model:node-prefix="user.node_prefix"
+                <MrsProvidersTab v-if="tab === 'providers'" :variant="variant" mode="user" v-model:node-prefix="user.node_prefix"
                   v-model:proxy-providers="inherited.proxy_providers" :global-proxy-providers="savedConfig.proxy_providers"
                   v-model:disabled-providers="inherited.disabled_providers"
                   v-model:custom-proxies="inherited.custom_proxies" :global-custom-proxies="savedConfig.custom_proxies"
@@ -429,9 +447,10 @@ async function showPreview() {
           </LoadState>
         </div>
       </div>
+      </div>
     </fieldset>
   </LoadState>
-  <MrsCloneModal v-if="cloneOpen && inherited && user" :key="user.uid" :users="users" :target="inherited"
+  <MrsCloneModal v-if="cloneOpen && inherited && user" :key="user.uid" :variant="variant" :users="users" :target="inherited"
     :username="user.username" :target-uid="user.uid" @close="cloneOpen = false" @apply="applyCopy" />
   <Modal v-if="importOpen" wide title="导入 YAML" :busy="busy" @close="importLifetime.invalidate">
     <form class="import-form" @submit.prevent="importYaml">
@@ -443,16 +462,17 @@ async function showPreview() {
   </Modal>
   <MrsPreviewModal v-if="previewOpen" :loading="previewLoading" :yaml="preview?.yaml ?? ''"
     :warnings="previewError ? [previewError] : preview?.warnings ?? []" :stats="preview?.stats ?? null"
-    :title="scope === 'global' ? '全局模板预览' : (user?.username ?? '') + ' 的 MRS 预览'"
+    :title="scope === 'global' ? '全局' + studioName + '模板预览' : (user?.username ?? '') + ' 的 ' + studioName + ' 预览'"
     @close="closePreview" @refresh="showPreview" />
 </template>
 
 <style scoped>
-.mrs-studio { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 16px; margin: 0; padding: 0; min-width: 0; border: 0; }
-.workspace { display: flex; flex-direction: column; min-width: 0; height: calc(100dvh - 116px); min-height: 360px; }
-.workspace-head { position: sticky; top: 0; z-index: 10; border-radius: 18px; flex: none; background: color-mix(in srgb, var(--solid) 82%, transparent); }
+.mrs-fieldset { display: block; border: 0; margin: 0; padding: 0; min-width: 0; min-inline-size: 0; width: 100%; max-width: 100%; }
+.mrs-studio { display: grid; grid-template-columns: clamp(208px, 20vw, 248px) minmax(0, 1fr); gap: 14px; width: 100%; max-width: 100%; min-width: 0; }
+.workspace { display: flex; flex-direction: column; min-width: 0; width: 100%; max-width: 100%; height: calc(100dvh - 116px); min-height: 360px; overflow-x: hidden; }
+.workspace-head { position: sticky; top: 0; z-index: 10; border-radius: 18px; flex: none; min-width: 0; max-width: 100%; background: color-mix(in srgb, var(--solid) 82%, transparent); }
 .action-bar, .actions, .settings-bar, .mode-switch, .link-actions, .studio-tabs { display: flex; align-items: center; }
-.action-bar, .actions, .settings-bar { flex-wrap: wrap; gap: 8px; }
+.action-bar, .actions, .settings-bar { flex-wrap: wrap; gap: 8px; min-width: 0; max-width: 100%; }
 .action-bar { justify-content: space-between; padding: 13px 15px; }
 .action-bar h1 { min-width: 0; overflow-wrap: anywhere; font-size: clamp(17px, 1.5vw, 22px); line-height: 1.25; }
 .settings-bar { padding: 0 15px 10px; gap: 8px 14px; }
@@ -469,7 +489,8 @@ async function showPreview() {
 .studio-tabs button { display: flex; align-items: center; gap: 5px; padding: 6px 8px; border-radius: 8px; white-space: nowrap; color: var(--muted); font-size: 12px; }
 .studio-tabs button[aria-pressed='true'] { color: var(--accent); background: var(--accent-bg); font-weight: 650; }
 .count { background: var(--hover); color: inherit; border-radius: 5px; padding: 0 4px; font-size: 10px; }
-.editor-scroll { flex: 1; min-height: 0; min-width: 0; overflow: auto; overflow-anchor: none; scrollbar-width: thin; padding: 12px 2px 4px; }
+.editor-scroll { flex: 1; min-height: 0; min-width: 0; max-width: 100%; overflow-y: auto; overflow-x: hidden; overflow-anchor: none; scrollbar-width: thin; padding: 12px 2px 4px; }
+.editor-scroll > * { min-width: 0; max-width: 100%; }
 .editor-scroll > * + *, .prefix + * { margin-top: 12px; }
 .routing { border-radius: 13px; padding: 9px 14px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 .routing summary { font-weight: 600; cursor: pointer; }

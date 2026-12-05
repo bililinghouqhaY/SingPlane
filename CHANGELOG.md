@@ -8,6 +8,22 @@
 
 - 继续扩展入站协议，候选包括 TUIC。
 
+## [1.2.0] - 2026-12-06
+
+### 新增（Added）
+
+- **标准订阅工作台（Standard Subscription Studio）** · 在 `/admin` 的 MRS Studio 上方新增“标准订阅”视图。管理员可通过工作台或 `/api/v1/admin/sub-config` 下的接口维护普通订阅的全局基线和成员覆写。首次配置时自动载入已有的 `clash_template_yaml`，sing-box 订阅支持面板路由规则。标准订阅配置可单独创建和恢复快照，也包含在全量快照中。
+
+### 改进（Changed）
+
+- **Mihomo DNS** · 标准订阅与 MRS 工作台补齐 Mihomo DNS 配置字段，可分别指定节点域名与直连域名的解析服务器，并配置 Hosts、Fake-IP 和解析策略。修复工作台右侧表单和操作按钮被裁切的问题。
+- **两阶段节点下线（Two-Phase Node Retirement）** · 解除端点引用后，删除已上报过的节点会进入可撤销的宽限期。控制面将其从订阅中摘除，拒绝新的端点分配，重置流量时也会保留下线状态。Agent 确认空配置后才会自动删除节点，此前可通过 `POST /api/v1/admin/nodes/{id}/cancel-retire` 撤销。
+
+### 安全（Security）
+
+- **IPv6 暴力破解自动封禁** · `rateLimitIP` 按 IPv6 `/64` 分桶，`clientIP` 向安全事件提供可解析的客户端源地址。系统可正确记录脱敏告警，并在达到策略阈值时封禁对应的 `/64`。
+- **安全审计与回归测试** · 加固认证会话、Passkey 登录与恢复、成员门户、加密备份及恢复校验，并补充订阅隔离和节点资源边界的回归测试。Nginx 示例启用 `limit_req_status 429;`，订阅请求触发限流时返回 `429 Too Many Requests`。[Nginx 配置示例](scripts/nginx.conf.example)
+
 ## [1.1.0] - 2026-12-05
 
 ### 新增（Added）

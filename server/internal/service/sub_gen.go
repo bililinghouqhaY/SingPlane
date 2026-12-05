@@ -73,58 +73,109 @@ func PruneLegacyTokens(ctx context.Context, tx *sql.Tx, uid string) error {
 	return nil
 }
 
-func SubscriptionFor(ctx context.Context, d *sql.DB, token string, now int64) (Subscription, error) {
-	var result Subscription
-	if token == "" {
-		return result, ErrSubscription
-	}
-	tx, err := d.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+type standardSubSnapshot struct {
+	user      db.Record
+	member    subMember
+	endpoints []db.Record
+	settings  map[string]string
+}
+
+// Select the whole user row so older databases can omit the AnyTLS password column.
+func authorizeStandardSubUser(ctx context.Context, tx *sql.Tx, token string, now int64) (db.Record, subMember, error) {
+	var subRow subMember
+	users, err := db.Rows(ctx, tx, "SELECT * FROM users WHERE sub_token=?", token)
 	if err != nil {
-		return result, err
-	}
-	defer tx.Rollback()
-	cols := "SELECT uid,tier,proxy_uuid,hy2_password,anytls_password,upload_bytes,download_bytes,traffic_limit_bytes,expire_at,status FROM users WHERE "
-	users, err := db.Rows(ctx, tx, cols+"sub_token=?", token)
-	if err != nil {
-		return result, err
+		return nil, subRow, err
 	}
 	if len(users) == 0 {
 		var mappings string
 		if err := tx.QueryRowContext(ctx, "SELECT value FROM system_settings WHERE key='legacy_tier_tokens'").Scan(&mappings); err != nil {
-			return result, err
+			return nil, subRow, err
 		}
 		var legacy map[string]legacyUser
 		if err = json.Unmarshal([]byte(mappings), &legacy); err != nil {
-			return result, err
+			return nil, subRow, err
 		}
 		l, ok := legacy[token]
 		if !ok {
-			return result, ErrSubscription
+			return nil, subRow, ErrSubscription
 		}
-		users, err = db.Rows(ctx, tx, cols+"uid=? AND tier=? AND NOT EXISTS(SELECT 1 FROM users WHERE mrs_token<>'' AND mrs_token=?)", l.UID, l.Tier, token)
+		users, err = db.Rows(ctx, tx, "SELECT * FROM users WHERE uid=? AND tier=? AND NOT EXISTS(SELECT 1 FROM users WHERE mrs_token<>'' AND mrs_token=?)", l.UID, l.Tier, token)
 		if err != nil {
-			return result, err
+			return nil, subRow, err
 		}
 	}
 	if len(users) == 0 {
-		return result, ErrSubscription
+		return nil, subRow, ErrSubscription
 	}
 	u := users[0]
 	expiry := u["expire_at"].(int64)
 	if u["status"] != "active" || (expiry > 0 && expiry <= now) {
-		return result, ErrSubscription
+		return nil, subRow, ErrSubscription
+	}
+	subRow, err = readSubMember(tx.QueryRowContext(ctx, subMemberQuery+"u.id=?", u["id"]))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, subRow, ErrSubscription
+		}
+		return nil, subRow, err
+	}
+	if subRow.HasConfigRow && !subRow.Enabled {
+		return nil, subRow, ErrSubscription
+	}
+	return u, subRow, nil
+}
+
+func loadStandardSubscription(ctx context.Context, d *sql.DB, token string, now int64) (standardSubSnapshot, error) {
+	var snap standardSubSnapshot
+	if token == "" {
+		return snap, ErrSubscription
+	}
+	tx, err := d.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return snap, err
+	}
+	defer tx.Rollback()
+	u, subRow, err := authorizeStandardSubUser(ctx, tx, token, now)
+	if err != nil {
+		return snap, err
 	}
 	settings, err := Settings(ctx, tx)
 	if err != nil {
-		return result, err
+		return snap, err
 	}
 	tier := u["tier"].(string)
 	endpoints, err := db.Rows(ctx, tx, "SELECT e.*"+activeEndpoints+" AND e.allow_"+tier+"=1 ORDER BY e.sort_order,e.id")
 	if err != nil {
-		return result, err
+		return snap, err
 	}
 	if err = tx.Commit(); err != nil {
+		return snap, err
+	}
+	return standardSubSnapshot{
+		user:      u,
+		member:    subRow,
+		endpoints: endpoints,
+		settings:  settings,
+	}, nil
+}
+
+func SubscriptionFor(ctx context.Context, d *sql.DB, token string, now int64) (Subscription, error) {
+	var result Subscription
+	snap, err := loadStandardSubscription(ctx, d, token, now)
+	if err != nil {
 		return result, err
+	}
+	u, subRow, endpoints, settings := snap.user, snap.member, snap.endpoints, snap.settings
+	tier := u["tier"].(string)
+	expiry := u["expire_at"].(int64)
+	if settings["sub_global_config"] != "" || subRow.HasConfigRow {
+		result.YAML, err = RenderStandardSubscription(settings, u, endpoints, subRow)
+		if err != nil {
+			return result, err
+		}
+		result.Headers = subscriptionHeaders("SingPlane-"+tier, u["upload_bytes"].(int64), u["download_bytes"].(int64), u["traffic_limit_bytes"].(int64), expiry)
+		return result, nil
 	}
 	proxies := []db.Record{}
 	names := []string{}

@@ -91,14 +91,18 @@ func (a *API) saveMRSGlobal(_ http.ResponseWriter, r *http.Request) (any, error)
 			return nil, apiError{409, "MRS configuration has changed"}
 		}
 	}
-	for k, p := range map[string]*string{"panel_domain": body.PanelDomain, "mrs_domain": body.MRSDomain, "panel_proxy_group": body.PanelProxyGroup, "panel_node_filter": body.PanelNodeFilter} {
-		if p == nil {
-			continue
+	sharedChanged, err := saveStudioSettings(ctx, tx, map[string]*string{
+		"panel_domain": body.PanelDomain, "mrs_domain": body.MRSDomain,
+		"panel_proxy_group": body.PanelProxyGroup, "panel_node_filter": body.PanelNodeFilter,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if sharedChanged {
+		if err := service.ValidateSubPublication(ctx, tx, service.MRSPreviewRequest{}); err != nil {
+			return nil, previewError(err)
 		}
-		if err = validateMRSSetting(k, *p); err != nil {
-			return nil, err
-		}
-		if _, err = tx.ExecContext(ctx, upsertSetting, k, *p); err != nil {
+		if _, err := advanceGlobalSubRevision(ctx, tx); err != nil {
 			return nil, err
 		}
 	}
@@ -165,6 +169,7 @@ func (a *API) mrsUserRecords(r *http.Request, single bool) ([]db.Record, error) 
  COALESCE(m.config_json,'{}') AS config_json,COALESCE(m.updated_at,0) AS updated_at`
 	if single {
 		stmt += `, u.sub_token, u.mrs_token,
+ COALESCE((SELECT enabled FROM user_sub_configs WHERE user_id=u.id),1) AS sub_enabled,
  COALESCE((SELECT value FROM system_settings WHERE key='sub_domain'),'') AS domain,
  COALESCE((SELECT value FROM system_settings WHERE key='sub_base_url'),'') AS base_url`
 	}
@@ -194,7 +199,11 @@ func (a *API) mrsUserRecords(r *http.Request, single bool) ([]db.Record, error) 
 		delete(item, "config_json")
 		if single {
 			host := subscriptionHost(item["domain"].(string), item["base_url"].(string), r.Host)
-			item["sub_url"] = subURL(host, item["sub_token"].(string))
+			item["sub_url"] = ""
+			if item["sub_enabled"] == int64(1) {
+				item["sub_url"] = subURL(host, item["sub_token"].(string))
+			}
+			delete(item, "sub_enabled")
 			item["mrs_url"] = mrsURL(host, item["mrs_token"].(string), enabled)
 			delete(item, "domain")
 			delete(item, "base_url")
@@ -255,7 +264,7 @@ func (a *API) saveMRSUser(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if err = tx.QueryRowContext(ctx, "SELECT u.id,u.uid,COALESCE(m.updated_at,0) FROM users u LEFT JOIN user_mrs_configs m ON u.id=m.user_id WHERE u.id=?", chi.URLParam(r, "id")).Scan(&id, &uid, &updated); err != nil {
 		return nil, err
 	}
-	if b.ExpectedUID != "" && b.ExpectedUID != uid {
+	if expected := r.URL.Query().Get("expected_uid"); (expected != "" && expected != uid) || (b.ExpectedUID != "" && b.ExpectedUID != uid) {
 		return nil, db.ErrUserIdentityChanged
 	}
 	if b.ExpectedUpdatedAt != nil && *b.ExpectedUpdatedAt != updated {

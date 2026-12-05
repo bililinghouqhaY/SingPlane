@@ -195,6 +195,9 @@ func initialize(conn *sql.DB, dir string, output io.Writer) error {
 	if _, err := tx.Exec("ALTER TABLE nodes ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 100"); err != nil && !strings.Contains(err.Error(), "duplicate column name: sort_order") {
 		return err
 	}
+	if _, err := tx.Exec("ALTER TABLE nodes ADD COLUMN retiring_at INTEGER NOT NULL DEFAULT 0"); err != nil && !strings.Contains(err.Error(), "duplicate column name: retiring_at") {
+		return err
+	}
 	for _, field := range []string{
 		"anytls_padding_scheme TEXT NOT NULL DEFAULT ''",
 		"relay_managed INTEGER NOT NULL DEFAULT 0 CHECK(relay_managed IN (0,1))",
@@ -266,6 +269,35 @@ func initialize(conn *sql.DB, dir string, output io.Writer) error {
 	}
 	if _, err := tx.Exec("INSERT OR IGNORE INTO system_settings VALUES('_sub_audit_key',?)", Token()); err != nil {
 		return err
+	}
+	var snapDDL string
+	if err := tx.QueryRow("SELECT COALESCE(sql,'') FROM sqlite_master WHERE type='table' AND name='config_snapshots'").Scan(&snapDDL); err != nil {
+		return err
+	}
+	if snapDDL != "" && !strings.Contains(snapDDL, "'sub'") {
+		for _, stmt := range []string{
+			`CREATE TABLE config_snapshots_v2 (
+ id INTEGER PRIMARY KEY,
+ label TEXT NOT NULL,
+ kind TEXT NOT NULL DEFAULT 'manual' CHECK(kind IN ('manual','auto_pre_restore','scheduled')),
+ scope TEXT NOT NULL DEFAULT 'full' CHECK(scope IN ('full','mrs','sub')),
+ sha256 TEXT NOT NULL,
+ size_bytes INTEGER NOT NULL,
+ stats_json TEXT NOT NULL DEFAULT '{}',
+ payload_gz BLOB NOT NULL,
+ created_by TEXT NOT NULL DEFAULT 'admin',
+ created_at INTEGER NOT NULL DEFAULT (unixepoch())
+)`,
+			`INSERT INTO config_snapshots_v2(id,label,kind,scope,sha256,size_bytes,stats_json,payload_gz,created_by,created_at)
+ SELECT id,label,kind,scope,sha256,size_bytes,stats_json,payload_gz,created_by,created_at FROM config_snapshots`,
+			`DROP TABLE config_snapshots`,
+			`ALTER TABLE config_snapshots_v2 RENAME TO config_snapshots`,
+			`CREATE INDEX IF NOT EXISTS idx_config_snapshots_created ON config_snapshots(created_at DESC)`,
+		} {
+			if _, err := tx.Exec(stmt); err != nil {
+				return err
+			}
+		}
 	}
 	// Upgraded installations may already have both a passkey and a live bootstrap secret.
 	if _, err := tx.Exec("UPDATE admins SET recovery_token_hash='' WHERE recovery_token_hash!='' AND EXISTS(SELECT 1 FROM passkey_credentials WHERE admin_id=admins.id)"); err != nil {

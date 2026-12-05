@@ -63,18 +63,20 @@ export async function items<T>(resource: string) {
 }
 export async function getUserSubscriptionLink(id: number, uid: string, kind: 'standard' | 'mrs') {
   if (!uid) throw new Error('用户身份不可用，请刷新列表')
-  const links = await api<{ sub_url: string; mrs_url: string; mrs_enabled: boolean }>(
+  const links = await api<{ sub_url: string; sub_enabled?: boolean; mrs_url: string; mrs_enabled: boolean }>(
     'admin/users/' + id + '/subscription-links?expected_uid=' + encodeURIComponent(uid),
   )
   if (kind === 'mrs' && links.mrs_enabled && links.mrs_url) return links.mrs_url
-  if (kind === 'standard' && links.sub_url) return links.sub_url
+  if (kind === 'standard' && links.sub_enabled !== false && links.sub_url) return links.sub_url
   throw new Error(kind === 'mrs' ? '该用户尚无可用 MRS 链接' : '订阅链接暂不可用')
 }
-export function importMrsYaml(yaml: string) {
-  return api<{ config: MRSConfig; warnings: string[] }>('admin/mrs/import-yaml', 'POST', { yaml })
+export function importMrsYaml(yaml: string, variant: 'mrs' | 'sub' = 'mrs') {
+  const base = variant === 'sub' ? 'admin/sub-config' : 'admin/mrs'
+  return api<{ config: MRSConfig; warnings: string[] }>(base + '/import-yaml', 'POST', { yaml })
 }
 export function previewMrs(draft: {
   user_id?: number
+  expected_uid?: string
   global_config?: MRSConfig
   user_override?: UserMRSOverride
   mode?: MRSUserDetailResponse['mode']
@@ -82,8 +84,9 @@ export function previewMrs(draft: {
   panel_domain?: string
   panel_proxy_group?: string
   panel_node_filter?: string
-}) {
-  return api<MRSPreviewResponse>('admin/mrs/preview', 'POST', { ...draft, redact_token: true })
+}, variant: 'mrs' | 'sub' = 'mrs') {
+  const base = variant === 'sub' ? 'admin/sub-config' : 'admin/mrs'
+  return api<MRSPreviewResponse>(base + '/preview', 'POST', { ...draft, redact_token: true })
 }
 export function generateReality() {
   return api<{ public_key: string; private_key: string; short_id: string }>(

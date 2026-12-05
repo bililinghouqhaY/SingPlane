@@ -6,6 +6,7 @@ type MRSBasicConfig struct {
 	AllowLAN           bool     `json:"allow_lan" yaml:"allow-lan"`
 	UnifiedDelay       bool     `json:"unified_delay" yaml:"unified-delay"`
 	TCPConcurrent      bool     `json:"tcp_concurrent" yaml:"tcp-concurrent"`
+	LogLevel           string   `json:"log_level,omitempty" yaml:"log-level,omitempty"`
 	GeoxMMDB           string   `json:"geox_mmdb" yaml:"-"`
 	GeoxGeosite        string   `json:"geox_geosite" yaml:"-"`
 	NTPEnable          bool     `json:"ntp_enable" yaml:"-"`
@@ -31,12 +32,18 @@ type MRSHostEntry struct {
 type MRSDnsConfig struct {
 	Enable                bool           `json:"enable" yaml:"enable"`
 	IPv6                  bool           `json:"ipv6" yaml:"ipv6"`
-	Listen                string         `json:"listen" yaml:"listen"`
+	Listen                string         `json:"listen" yaml:"listen,omitempty"`
 	EnhancedMode          string         `json:"enhanced_mode" yaml:"enhanced-mode"`
 	FakeIPRange           string         `json:"fake_ip_range" yaml:"fake-ip-range"`
 	FakeIPRange6          string         `json:"fake_ip_range6" yaml:"fake-ip-range6"`
 	FakeIPFilterMode      string         `json:"fake_ip_filter_mode" yaml:"fake-ip-filter-mode"`
 	FakeIPFilter          []string       `json:"fake_ip_filter" yaml:"fake-ip-filter"`
+	CacheAlgorithm        string         `json:"cache_algorithm" yaml:"cache-algorithm,omitempty"`
+	PreferH3              *bool          `json:"prefer_h3,omitempty" yaml:"prefer-h3,omitempty"`
+	RespectRules          *bool          `json:"respect_rules,omitempty" yaml:"respect-rules,omitempty"`
+	UseHosts              *bool          `json:"use_hosts,omitempty" yaml:"use-hosts,omitempty"`
+	UseSystemHosts        *bool          `json:"use_system_hosts,omitempty" yaml:"use-system-hosts,omitempty"`
+	Rebind                *bool          `json:"rebind,omitempty" yaml:"rebind,omitempty"`
 	DefaultNameserver     []string       `json:"default_nameserver" yaml:"default-nameserver"`
 	ProxyServerNameserver []string       `json:"proxy_server_nameserver" yaml:"proxy-server-nameserver"`
 	NameserverPolicy      []MRSDnsPolicy `json:"nameserver_policy" yaml:"-"`
@@ -100,7 +107,7 @@ type MRSRuleProvider struct {
 	Name     string `json:"name" yaml:"-"`
 	Enabled  bool   `json:"enabled" yaml:"-"`
 	Behavior string `json:"behavior" yaml:"behavior"`
-	Format   string `json:"format" yaml:"format"`
+	Format   string `json:"format" yaml:"format,omitempty"`
 	Interval int    `json:"interval" yaml:"interval"`
 	URL      string `json:"url" yaml:"url"`
 }

@@ -30,6 +30,15 @@ import PageHead from '../components/PageHead.vue'
 import LoadState from '../components/LoadState.vue'
 import UsageBar from '../components/UsageBar.vue'
 import FormActions from '../components/FormActions.vue'
+interface DeleteNodeResult {
+  ok?: boolean
+  deleted?: boolean
+  retiring?: boolean
+  forced?: boolean
+}
+function isRetiring(n: PhysicalNode) {
+  return (n.retiring_at || 0) > 0
+}
 const globalVersion = ref('')
 const globalAgentVersion = ref('')
 const { data, loading, error, load } = useResource(async () => {
@@ -45,6 +54,9 @@ const { busy, run } = useAction()
 const query = ref(''),
   editing = ref<PhysicalNode | null>(null),
   open = ref(false)
+const retireBanner = ref('')
+const forceRetireNode = ref<PhysicalNode | null>(null)
+const forceRetireConfirmed = ref(false)
 const visible = computed(() =>
   data.value.filter((n) =>
     (n.code + ' ' + n.name + ' ' + n.region)
@@ -178,7 +190,7 @@ let refreshTimer: number
 onMounted(() => {
   refreshTimer = window.setInterval(() => {
     if (document.visibilityState === 'visible' && draggingId.value === null && !loading.value && !busy.value &&
-        !open.value && !upgrade.value && !install.value) void load()
+        !open.value && !upgrade.value && !install.value && !forceRetireNode.value) void load()
   }, 15000)
 })
 onUnmounted(() => window.clearInterval(refreshTimer))
@@ -362,14 +374,52 @@ function submitUpgrade() {
   }, '核心升级已下发，版本将在节点上报后更新')
 }
 function act(n: PhysicalNode, remove = false) {
-  if (confirm((remove ? '删除节点' : '清零节点流量') + '「' + n.name + '」？'))
+  if (remove) {
+    if (!confirm('删除节点「' + n.name + '」？\n\n已连接过的节点将先进入安全退役状态，待 Agent 拉取并应用空配置后自动删除。')) return
     run(async () => {
-      await api(
-        'admin/nodes/' + n.id + (remove ? '' : '/reset-traffic'),
-        remove ? 'DELETE' : 'POST',
-      )
+      const res = await api<DeleteNodeResult>('admin/nodes/' + n.id, 'DELETE')
+      await load()
+      if (res?.retiring && !res?.deleted) {
+        const message = '节点已进入安全退役状态，将在 Agent 拉取并应用空配置后自动删除；若主机已彻底失联，可使用「强制退役」。'
+        retireBanner.value = `「${n.name}」：${message}`
+        notify(message)
+      } else {
+        notify('节点已删除')
+      }
+    })
+    return
+  }
+  if (confirm('清零节点流量「' + n.name + '」？')) {
+    run(async () => {
+      await api('admin/nodes/' + n.id + '/reset-traffic', 'POST')
       await load()
     }, '操作已完成')
+  }
+}
+function openForceRetire(n: PhysicalNode) {
+  forceRetireNode.value = n
+  forceRetireConfirmed.value = false
+}
+function closeForceRetire() {
+  forceRetireNode.value = null
+  forceRetireConfirmed.value = false
+}
+function submitForceRetire() {
+  const n = forceRetireNode.value
+  if (!n || !forceRetireConfirmed.value) return
+  run(async () => {
+    await api<DeleteNodeResult>('admin/nodes/' + n.id + '?force=1', 'DELETE')
+    closeForceRetire()
+    retireBanner.value = ''
+    await load()
+  }, '节点已强制退役并删除，请确保宿主机已手动停止 singplane-agent / sing-box')
+}
+function cancelRetire(n: PhysicalNode) {
+  run(async () => {
+    await api('admin/nodes/' + n.id + '/cancel-retire', 'POST')
+    retireBanner.value = ''
+    await load()
+  }, `已取消节点「${n.name}」的退役状态`)
 }
 </script>
 <template>
@@ -391,6 +441,11 @@ function act(n: PhysicalNode, remove = false) {
         placeholder="搜索节点或地区"
     /></label>
   </div>
+  <div v-if="retireBanner" class="retire-notice" role="status">
+    <CircleAlert :size="16" aria-hidden="true" />
+    <span>{{ retireBanner }}</span>
+    <button type="button" class="link" @click="retireBanner = ''">知道了</button>
+  </div>
   <LoadState
     :loading="loading && !data.length"
     :error="error"
@@ -399,7 +454,7 @@ function act(n: PhysicalNode, remove = false) {
     @retry="load"
     ><div class="node-grid">
       <article v-for="(n, index) in visible" :key="n.id" class="glass node-card"
-        :class="{ dragging: draggingId === n.id, 'drop-target': dropTarget === n.id }"
+        :class="{ dragging: draggingId === n.id, 'drop-target': dropTarget === n.id, retiring: isRetiring(n) }"
         @dragover="overCard($event, n.id)" @dragleave="leaveCard" @drop="dropCard($event, index)">
         <header class="card-head">
           <div class="identity">
@@ -409,9 +464,9 @@ function act(n: PhysicalNode, remove = false) {
               <small>{{ n.code.toUpperCase() }} · {{ n.region }}</small>
             </div>
           </div>
-          <span class="pill" :class="n.status !== 'active' ? 'red' : n.online ? 'mint' : 'neutral'"
+          <span class="pill" :class="isRetiring(n) ? 'amber' : n.status !== 'active' ? 'red' : n.online ? 'mint' : 'neutral'"
             ><i class="status-dot" />{{
-              n.status !== 'active' ? statuses[n.status] : n.online ? '在线' : '离线'
+              isRetiring(n) ? '退役中 · 等待清空配置' : n.status !== 'active' ? statuses[n.status] : n.online ? '在线' : '离线'
             }}</span
           >
           <button type="button" class="icon node-grip" :draggable="canReorder"
@@ -498,43 +553,57 @@ function act(n: PhysicalNode, remove = false) {
             :title="`${p.label}: ${p.result.status}${p.result.region ? ' (' + p.result.region + ')' : ''}${p.result.latency_ms ? ' · ' + p.result.latency_ms + 'ms' : ''}${p.result.detail ? ' · ' + p.result.detail : ''}`"
           >{{ p.label }}{{ p.result.region ? ' ' + p.result.region : '' }}</span>
         </div>
+        <div v-if="isRetiring(n)" class="retiring-card-banner" role="status">
+          <CircleAlert :size="15" aria-hidden="true" />
+          <span>已于 {{ date(n.retiring_at || 0, true) }} 发起安全退役，等待 Agent 拉取并应用空配置后自动删除；若主机已彻底失联，可使用「强制退役」。</span>
+        </div>
         <footer class="node-footer">
-          <button class="btn mini" :disabled="busy" @click="command(n)">
-            <Terminal :size="15" />安装命令
-          </button>
-          <button class="btn mini" :disabled="busy" @click="openUpgrade(n)">
-            <ArrowUpCircle :size="15" />核心升级
-          </button>
-          <button class="btn mini" :disabled="busy" @click="openAgentUpgrade(n)">
-            <ArrowUpCircle :size="15" />Agent 升级
-          </button>
-          <button class="btn mini" :disabled="busy" @click="probeNode(n)">
-            <Radar :size="15" />巡检
-          </button>
-          <button class="btn mini" :disabled="busy" @click="edit(n, true)">
-            <SlidersHorizontal :size="15" />校准流量
-          </button>
-          <div class="actions">
-            <button class="icon" title="编辑节点" aria-label="编辑节点" @click="edit(n)">
-              <Pencil /></button
-            ><button
-              class="icon"
-              title="重置节点流量"
-              aria-label="重置节点流量"
-              :disabled="busy"
-              @click="act(n)"
-            >
-              <RotateCw /></button
-            ><button
-              class="icon danger-text"
-              title="删除节点"
-              aria-label="删除节点"
-              :disabled="busy"
-              @click="act(n, true)"
-            >
-              <Trash2 />
+          <template v-if="isRetiring(n)">
+            <button class="btn mini" :disabled="busy" @click="cancelRetire(n)">
+              <RotateCw :size="14" />取消退役
             </button>
-          </div>
+            <button class="btn mini danger-text" :disabled="busy" @click="openForceRetire(n)">
+              <Trash2 :size="14" />强制退役
+            </button>
+          </template>
+          <template v-else>
+            <button class="btn mini" :disabled="busy" @click="command(n)">
+              <Terminal :size="15" />安装命令
+            </button>
+            <button class="btn mini" :disabled="busy" @click="openUpgrade(n)">
+              <ArrowUpCircle :size="15" />核心升级
+            </button>
+            <button class="btn mini" :disabled="busy" @click="openAgentUpgrade(n)">
+              <ArrowUpCircle :size="15" />Agent 升级
+            </button>
+            <button class="btn mini" :disabled="busy" @click="probeNode(n)">
+              <Radar :size="15" />巡检
+            </button>
+            <button class="btn mini" :disabled="busy" @click="edit(n, true)">
+              <SlidersHorizontal :size="15" />校准流量
+            </button>
+            <div class="actions">
+              <button class="icon" title="编辑节点" aria-label="编辑节点" @click="edit(n)">
+                <Pencil /></button
+              ><button
+                class="icon"
+                title="重置节点流量"
+                aria-label="重置节点流量"
+                :disabled="busy"
+                @click="act(n)"
+              >
+                <RotateCw /></button
+              ><button
+                class="icon danger-text"
+                title="删除节点"
+                aria-label="删除节点"
+                :disabled="busy"
+                @click="act(n, true)"
+              >
+                <Trash2 />
+              </button>
+            </div>
+          </template>
         </footer>
       </article></div
   ></LoadState>
@@ -701,6 +770,30 @@ function act(n: PhysicalNode, remove = false) {
       </button>
     </div></Modal
   >
+  <Modal
+    v-if="forceRetireNode"
+    :title="forceRetireNode.name + ' · 强制退役'"
+    :busy="busy"
+    @close="closeForceRetire"
+  >
+    <form class="force-retire-form" @submit.prevent="submitForceRetire">
+      <div class="force-retire-warning" role="alert">
+        <CircleAlert :size="18" aria-hidden="true" />
+        <div>
+          <strong>该节点尚未确认清空本地代理配置</strong>
+          <p>强制退役将立即永久删除控制端中的节点记录，此后节点即使恢复联网也无法再自动拉取空配置。您必须在宿主机上手动停止并禁用 <code>singplane-agent</code> 与 <code>sing-box</code> 服务，避免旧配置与用户凭据继续生效。</p>
+        </div>
+      </div>
+      <label class="check-row">
+        <input v-model="forceRetireConfirmed" type="checkbox" :disabled="busy" />
+        我已知晓风险，并确认宿主机已停机或将手动停止 <code>singplane-agent</code> / <code>sing-box</code>
+      </label>
+      <footer class="form-actions">
+        <button class="btn" type="button" :disabled="busy" @click="closeForceRetire">取消</button>
+        <button class="btn danger-text" :disabled="busy || !forceRetireConfirmed">确认强制退役</button>
+      </footer>
+    </form>
+  </Modal>
   <AgentUpgradeModal
     :open="agentUpgradeOpen"
     :node="agentUpgradeNode"
@@ -715,5 +808,62 @@ function act(n: PhysicalNode, remove = false) {
   flex-wrap: wrap;
   gap: 6px;
   margin: 10px 0 6px;
+}
+.retire-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding: 11px 14px;
+  border-radius: 13px;
+  background: var(--amber-bg);
+  color: var(--amber);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.retire-notice .link {
+  margin-left: auto;
+  color: inherit;
+  text-decoration: underline;
+  font-size: 12px;
+}
+.node-card.retiring {
+  border-color: color-mix(in srgb, var(--amber) 42%, var(--rim));
+}
+.retiring-card-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin-top: 10px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--amber-bg);
+  color: var(--amber);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.retiring-card-banner svg {
+  margin-top: 2px;
+}
+.force-retire-form {
+  display: grid;
+  gap: 14px;
+}
+.force-retire-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--red-bg);
+  color: var(--red);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.force-retire-warning svg {
+  margin-top: 2px;
+}
+.force-retire-warning p {
+  margin-top: 4px;
 }
 </style>

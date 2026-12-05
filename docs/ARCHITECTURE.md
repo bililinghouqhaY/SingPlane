@@ -28,6 +28,7 @@ erDiagram
     admins ||--o{ passkey_credentials : registers
     users ||--o{ user_passkey_credentials : registers
     users ||--o| user_mrs_configs : customizes
+    users ||--o| user_sub_configs : customizes
     nodes ||--o{ endpoints : hosts
     nodes |o--o{ endpoints : relays
     nodes ||--o{ agent_reports : submits
@@ -82,15 +83,22 @@ erDiagram
 
 | 子系统 | 数据与职责 | 管理路径（相对前缀） |
 | --- | --- | --- |
+| 标准订阅工作台 | `/admin` 的“标准订阅”视图通过 `/api/v1/admin/sub-config` 下的接口读取、预览和保存配置。全局基线存于 `system_settings` 表的 `sub_global_config` 键，成员覆写存于 `user_sub_configs`。 | `GET`／`PUT /sub-config/global`、`GET`／`PUT /sub-config/users/{id}`、`POST /sub-config/preview` |
 | 订阅渲染与访问审计 | `sub_formats` 按普通订阅的 `format` 生成 Mihomo YAML、sing-box JSON、URI 或 Base64 列表。`/mrs/{mrs_token}` 单独渲染 MRS。`sub_audit` 按成员记录订阅类型、格式、客户端及脱敏来源。 | `GET /sub-audit`、`GET /users/{id}/sub-audit` |
 | 端点与中转 | 控制面为落地节点生成 AnyTLS 等协议的入站配置。`relay` 校验中转目标，托管模式将 TCP 或 UDP 转发写入中转节点的 sing-box 配置。端点卡片排序单独保存。 | `POST /endpoints/reorder` |
 | 主动防御 | Agent 采集 TCP/UDP 套接字数量，Rust `activity.rs` 从 sing-box 连接日志提取成员、端点与脱敏来源。`active_clients` 按时间窗口统计活跃网段，`security_policy` 读取风控策略，`security_defense` 记录安全事件并处理封禁。 | `GET /security/overview`、`GET /security/active-devices`、`GET`／`POST /security/bans`、`DELETE /security/bans/{id}` |
 | 解锁探测 | Rust `probe.rs` 从节点出口探测流媒体与 AI 服务。控制面的 `probe` 模块保存各节点最近的探测结果，并通过心跳分发巡检周期或手动探测请求。 | `GET /probes`、`POST /probes/run-all`、`POST /nodes/{id}/probe` |
 | Agent 自升级 | `agent_update` 按节点架构和目标版本提供更新描述。Rust `agent_ota.rs` 校验签名、摘要及候选程序的版本后替换可执行文件。 | `GET /agent-releases`、`POST /nodes/{id}/upgrade-agent` |
 
+### 两阶段节点下线
+
+`DELETE /api/v1/admin/nodes/{id}` 先检查落地和中转端点引用，有引用时返回 HTTP 409。对已解除引用且曾经上报的节点，控制面将状态设为 `disabled`，用 `retiring_at` 记录下线开始时间。订阅和新端点分配会排除该节点，流量重置也不会将它重新启用。Agent 上报已应用的空配置哈希后，控制面自动删除节点。
+
+在收到确认前，`POST /api/v1/admin/nodes/{id}/cancel-retire` 可清除 `retiring_at`。节点仍处于停用状态，管理员可按需重新启用。从未上报且没有端点引用的节点可直接删除。
+
 ## 快照与恢复语义
 
-**快照范围。** `mrs` 包含相关全局设置和按成员 UID 关联的覆写。扩大到 `full` 时另含节点、端点、用户、内核发布记录及系统设置。两者均为配置备份。小时流量历史、可用性采样和 WebAuthn 凭据表仅保存在本机数据库中。
+**快照范围。** `sub` 保存普通订阅的全局基线、`clash_template_yaml` 和按成员 UID 关联的覆写。`mrs` 保存 MRS 的全局设置和成员覆写。`full` 包含两套配置以及节点、端点、用户、发布记录和系统设置。还原缺少 `user_sub_configs` 的旧快照时，会保留已有的普通订阅覆写。小时流量历史、可用性采样和 WebAuthn 凭据表仅保存在本机数据库中。
 
 **导出与检查。** 手动或定时快照可导出为 gzip JSON。加密导出使用 scrypt 派生密钥和 AES-256-GCM 认证加密。导入前可调用 `inspect` 检查格式、范围、SHA-256 和记录数量。全量明文导出包含节点与成员的凭据，应按密钥材料保管。[备份编解码](../server/internal/service/backup_codec.go)
 
@@ -98,6 +106,7 @@ erDiagram
 
 ## 安全边界
 
+- **限流与自动封禁** · `rateLimitIP` 用 IPv6 `/64` 作为限流桶键。`clientIP` 提供可解析的源地址，安全服务据此生成脱敏事件，并在暴力破解达到阈值时封禁该前缀。入口层的 Nginx 通过 `limit_req_status 429;` 对超限的订阅请求返回 HTTP 429。
 - **会话与写操作** · HTTPS 使用 `__Host-` 前缀 Cookie，并启用 `HttpOnly`、`Secure` 和 `SameSite=Strict`。携带会话的写请求校验 Origin 或 Referer。MRS 编辑传入 `expected_updated_at`，版本冲突返回 HTTP 409。
 - **输入与预览** · 服务端对请求体和 YAML 展开预算设限。MRS 预览复用发布渲染逻辑，遮盖 provider URL、令牌和已识别的代理密钥字段。[YAML 处理](../server/internal/service/mrs_yaml.go)
 - **安装与升级** · Agent 校验更新地址与面板同源，HTTP 客户端禁用重定向。OTA 使用 SHA-256 和预置公钥验证 Ed25519 签名。Agent 自升级使用签名域 `singplane-agent-ota-v1`，内核升级使用 `singplane-ota-v1`。gRPC 统计服务限制在本地回环接口。[内核 OTA 校验](../agent/src/ota.rs) · [内核管理](../agent/src/singbox.rs)

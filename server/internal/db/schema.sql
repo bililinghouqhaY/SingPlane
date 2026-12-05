@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS passkey_credentials (
  last_used_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS users (
- id INTEGER PRIMARY KEY, uid TEXT NOT NULL UNIQUE CHECK(length(uid)>0 AND instr(uid,'#')=0),
+ id INTEGER PRIMARY KEY, uid TEXT NOT NULL UNIQUE CHECK(length(uid)>0 AND instr(uid,'#')=0 AND instr(uid,'>')=0),
  username TEXT NOT NULL UNIQUE CHECK(length(trim(username))>0), sub_token TEXT NOT NULL UNIQUE CHECK(length(sub_token)>0),
  mrs_token TEXT NOT NULL DEFAULT '',
  proxy_uuid TEXT NOT NULL UNIQUE CHECK(length(proxy_uuid)>0), hy2_password TEXT NOT NULL UNIQUE CHECK(length(hy2_password)>0),
@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS nodes (
  core_version TEXT NOT NULL DEFAULT '', desired_core_version TEXT NOT NULL DEFAULT '',
  desired_agent_version TEXT NOT NULL DEFAULT '',
  probe_requested_at INTEGER NOT NULL DEFAULT 0,
- sort_order INTEGER NOT NULL DEFAULT 100
+ sort_order INTEGER NOT NULL DEFAULT 100,
+ retiring_at INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE TABLE IF NOT EXISTS endpoints (
  id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE CHECK(length(trim(name))>0),
@@ -69,7 +70,7 @@ CREATE TABLE IF NOT EXISTS endpoints (
  relay_listen_port INTEGER NOT NULL DEFAULT 0 CHECK(relay_listen_port BETWEEN 0 AND 65535),
  relay_target_host TEXT NOT NULL DEFAULT '',
  relay_target_port INTEGER NOT NULL DEFAULT 0 CHECK(relay_target_port BETWEEN 0 AND 65535),
- inbound_tag TEXT NOT NULL CHECK(length(inbound_tag)>0), tag_suffix TEXT NOT NULL DEFAULT 'direct' CHECK(length(tag_suffix)>0 AND instr(tag_suffix,'#')=0),
+ inbound_tag TEXT NOT NULL CHECK(length(inbound_tag)>0), tag_suffix TEXT NOT NULL DEFAULT 'direct' CHECK(length(tag_suffix)>0 AND instr(tag_suffix,'#')=0 AND instr(tag_suffix,'>')=0),
  listen_addr TEXT NOT NULL DEFAULT '::', listen_port INTEGER NOT NULL CHECK(listen_port BETWEEN 1 AND 65535),
  client_host TEXT NOT NULL CHECK(length(client_host)>0), client_port INTEGER NOT NULL CHECK(client_port BETWEEN 1 AND 65535),
  tls_sni TEXT NOT NULL DEFAULT '', tls_cert_pem TEXT NOT NULL DEFAULT '', tls_key_pem TEXT NOT NULL DEFAULT '', tls_alpn TEXT NOT NULL DEFAULT '',
@@ -103,6 +104,14 @@ CREATE TABLE IF NOT EXISTS user_mrs_configs (
  config_json TEXT NOT NULL DEFAULT '{}',
  updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
+CREATE TABLE IF NOT EXISTS user_sub_configs (
+ user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+ enabled INTEGER NOT NULL DEFAULT 1,
+ mode TEXT NOT NULL DEFAULT 'inherit',
+ node_prefix TEXT NOT NULL DEFAULT '',
+ config_json TEXT NOT NULL DEFAULT '{}',
+ updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
 CREATE TABLE IF NOT EXISTS node_uptime_buckets (
  node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
  bucket_ts INTEGER NOT NULL,
@@ -116,7 +125,7 @@ CREATE TABLE IF NOT EXISTS config_snapshots (
  id INTEGER PRIMARY KEY,
  label TEXT NOT NULL,
  kind TEXT NOT NULL DEFAULT 'manual' CHECK(kind IN ('manual','auto_pre_restore','scheduled')),
- scope TEXT NOT NULL DEFAULT 'full' CHECK(scope IN ('full','mrs')),
+ scope TEXT NOT NULL DEFAULT 'full' CHECK(scope IN ('full','mrs','sub')),
  sha256 TEXT NOT NULL,
  size_bytes INTEGER NOT NULL,
  stats_json TEXT NOT NULL DEFAULT '{}',

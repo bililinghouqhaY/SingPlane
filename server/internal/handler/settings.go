@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"context"
+	"database/sql"
 	"net/http"
 	"net/url"
 	"singplane/server/internal/db"
@@ -10,6 +12,30 @@ import (
 )
 
 const upsertSetting = "INSERT INTO system_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+
+// Both studios expose the same panel settings. Only a changed value invalidates
+// a draft in the other studio.
+func saveStudioSettings(ctx context.Context, tx *sql.Tx, values map[string]*string) (bool, error) {
+	changed := false
+	for k, v := range values {
+		if v == nil {
+			continue
+		}
+		if err := validateMRSSetting(k, *v); err != nil {
+			return false, err
+		}
+		res, err := tx.ExecContext(ctx, upsertSetting+" WHERE value != excluded.value", k, *v)
+		if err != nil {
+			return false, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+		changed = changed || n > 0
+	}
+	return changed, nil
+}
 
 var subAuditRanges = map[string][2]int{
 	"sub_leak_window_minutes": {5, 1440},
@@ -47,9 +73,11 @@ func (a *API) getSettings(_ http.ResponseWriter, r *http.Request) (any, error) {
 	settings["tg_bot_token_configured"] = strconv.FormatBool(settings["tg_bot_token"] != "")
 	settings["tg_bot_token"] = ""
 	delete(settings, "mrs_global_config")
+	delete(settings, "sub_global_config")
 	delete(settings, "_member_descriptor_key")
 	delete(settings, "_sub_audit_key")
 	delete(settings, "mrs_global_updated_at")
+	delete(settings, "sub_global_updated_at")
 	settings["legacy_tier_tokens"] = ""
 	return settings, nil
 }
@@ -61,7 +89,7 @@ func (a *API) selectedSettings(r *http.Request, fields []string) (map[string]str
 	for _, field := range fields {
 		key := strings.TrimSpace(field)
 		switch key {
-		case "mrs_global_config", "tg_bot_token", "legacy_tier_tokens", "clash_template_yaml":
+		case "mrs_global_config", "sub_global_config", "tg_bot_token", "legacy_tier_tokens", "clash_template_yaml":
 			continue
 		case "tg_bot_token_configured":
 			key = "tg_bot_token"
@@ -117,6 +145,7 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) (any, error) {
 	}
 	defer tx.Rollback()
 	panelChanged := false
+	subBaselineChanged := false
 	for k, v := range values {
 		if !knownPublicSetting(k) {
 			return nil, bad("unknown setting: " + k)
@@ -133,7 +162,7 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) (any, error) {
 			}
 		}
 		switch k {
-		case "mrs_global_config", "legacy_tier_tokens", "agent_target_version", "agent_sha256_amd64", "agent_sha256_arm64", "singbox_target_version":
+		case "mrs_global_config", "sub_global_config", "legacy_tier_tokens", "agent_target_version", "agent_sha256_amd64", "agent_sha256_arm64", "singbox_target_version":
 			return nil, bad("protected setting: " + k)
 		case "panel_domain", "mrs_domain", "sub_domain", "panel_proxy_group", "panel_node_filter":
 			if err := validateMRSSetting(k, v); err != nil {
@@ -168,6 +197,12 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) (any, error) {
 			return nil, err
 		}
 		switch k {
+		case "clash_template_yaml", "sub_enable_ipv6", "sub_enable_fakeip":
+			n, err := res.RowsAffected()
+			if err != nil {
+				return nil, err
+			}
+			subBaselineChanged = subBaselineChanged || n > 0
 		case "panel_domain", "panel_proxy_group", "panel_node_filter", "mrs_domain", "sub_domain", "panel_group_hidden":
 			n, err := res.RowsAffected()
 			if err != nil {
@@ -181,6 +216,14 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) (any, error) {
 			return nil, previewError(err)
 		}
 		if _, err := advanceGlobalMRSRevision(r.Context(), tx); err != nil {
+			return nil, err
+		}
+		if err := service.ValidateSubPublication(r.Context(), tx, service.MRSPreviewRequest{}); err != nil {
+			return nil, previewError(err)
+		}
+	}
+	if panelChanged || subBaselineChanged {
+		if _, err := advanceGlobalSubRevision(r.Context(), tx); err != nil {
 			return nil, err
 		}
 	}

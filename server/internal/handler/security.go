@@ -115,6 +115,10 @@ func (l *limiter) allow(ip string, now time.Time) bool {
 	return true
 }
 func clientIP(r *http.Request) string {
+	return service.ExtractClientIP(r)
+}
+
+func rateLimitIP(r *http.Request) string {
 	raw := service.ExtractClientIP(r)
 	if ip, err := netip.ParseAddr(raw); err == nil {
 		ip = ip.Unmap()
@@ -125,6 +129,28 @@ func clientIP(r *http.Request) string {
 	}
 	return raw
 }
+
+const (
+	maxAuthJSONBodyBytes = 16 << 10
+	maxWebAuthnBodyBytes = 64 << 10
+)
+
+func capAuthBody(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || r.Body == nil {
+		return
+	}
+	var limit int64
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/init-login"), strings.HasSuffix(r.URL.Path, "/recovery/login"), strings.HasSuffix(r.URL.Path, "/passkey/login/begin"):
+		limit = maxAuthJSONBodyBytes
+	case strings.HasSuffix(r.URL.Path, "/passkey/login/finish"), strings.HasSuffix(r.URL.Path, "/passkey/register/finish"):
+		limit = maxWebAuthnBodyBytes
+	default:
+		return
+	}
+	r.Body = &limitedRequestBody{ReadCloser: http.MaxBytesReader(w, r.Body, limit)}
+}
+
 func (a *API) authRateKey(r *http.Request, member bool) (string, error) {
 	identity := ""
 	if sid := a.auth.SessionID(r, member); sid != "" {
@@ -134,19 +160,21 @@ func (a *API) authRateKey(r *http.Request, member bool) (string, error) {
 		case strings.HasSuffix(r.URL.Path, "/passkey/login/finish"):
 			identity = a.auth.LoginChallengeName(r, member)
 		case strings.HasSuffix(r.URL.Path, "/init-login"), strings.HasSuffix(r.URL.Path, "/recovery/login"), strings.HasSuffix(r.URL.Path, "/passkey/login/begin"):
-			body, err := io.ReadAll(r.Body)
-			if err != nil {
-				return "", bodyDecodeError(err, "invalid authentication body")
-			}
-			r.Body = io.NopCloser(bytes.NewReader(body))
-			var login struct{ Username string }
-			if json.Unmarshal(body, &login) == nil {
-				identity = auth.UsernameRateKey(login.Username)
+			if r.Body != nil {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					return "", bodyDecodeError(err, "invalid authentication body")
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				var login struct{ Username string }
+				if json.Unmarshal(body, &login) == nil {
+					identity = auth.UsernameRateKey(login.Username)
+				}
 			}
 		}
 	}
 	hash := sha256.Sum256([]byte(identity))
-	return clientIP(r) + "|" + hex.EncodeToString(hash[:]), nil
+	return rateLimitIP(r) + "|" + hex.EncodeToString(hash[:]), nil
 }
 
 type secGuardKey struct{}
@@ -181,7 +209,7 @@ func (a *API) rateLimits(next http.Handler) http.Handler {
 	adminIP, memberIP, agentSync := newLimiter(60, 25), newLimiter(60, 25), newLimiter(240, 60)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var l, ipLimiter *limiter
-		ipKey := clientIP(r)
+		ipKey := rateLimitIP(r)
 		key := ipKey
 		switch p := r.URL.Path; {
 		case strings.HasPrefix(p, "/api/v1/auth/"):
@@ -193,17 +221,8 @@ func (a *API) rateLimits(next http.Handler) http.Handler {
 		case p == "/api/v1/agent/sync":
 			l = agentSync
 		}
-		if l == member || l == admin {
-			var err error
-			key, err = a.authRateKey(r, l == member)
-			if err != nil {
-				writeAPIError(w, r, err)
-				return
-			}
-		}
 		now := time.Now()
-		limited := (ipLimiter != nil && !ipLimiter.allow(ipKey, now)) || (l != nil && !l.allow(key, now))
-		if limited {
+		rejectRateLimit := func() {
 			_ = a.secGuard().RecordEvent(r.Context(), service.SecurityEventInput{
 				Category: service.SecCatRateLimit,
 				Severity: "warn",
@@ -211,6 +230,22 @@ func (a *API) rateLimits(next http.Handler) http.Handler {
 				Path:     r.URL.Path,
 			}, now)
 			write(w, 429, db.Record{"error": "rate limit exceeded"})
+		}
+		if ipLimiter != nil && !ipLimiter.allow(ipKey, now) {
+			rejectRateLimit()
+			return
+		}
+		if l == member || l == admin {
+			capAuthBody(w, r)
+			var err error
+			key, err = a.authRateKey(r, l == member)
+			if err != nil {
+				writeAPIError(w, r, err)
+				return
+			}
+		}
+		if l != nil && !l.allow(key, now) {
+			rejectRateLimit()
 			return
 		}
 		next.ServeHTTP(w, r)

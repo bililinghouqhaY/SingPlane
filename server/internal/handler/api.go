@@ -181,6 +181,7 @@ func New(d *sql.DB, c config.Config) (http.Handler, error) {
 	})
 	r.Route("/api/v1/admin", func(r chi.Router) {
 		r = r.With(checkOrigin(c.RPOrigins), a.require)
+		r.Route("/sub-config", a.subConfigRoutes)
 		r.Route("/mrs", a.mrsRoutes)
 		r.Route("/backups", a.backupRoutes)
 		r.Get("/dashboard", wrap(a.dashboard))
@@ -207,6 +208,9 @@ func New(d *sql.DB, c config.Config) (http.Handler, error) {
 				if table == "users" {
 					return a.deleteUser(r)
 				}
+				if table == "nodes" {
+					return a.deleteNode(r)
+				}
 				return a.change(r, "DELETE FROM "+table+" WHERE id=?", chi.URLParam(r, "id"))
 			}))
 		}
@@ -225,8 +229,9 @@ func New(d *sql.DB, c config.Config) (http.Handler, error) {
 			return subscriptionURLs(r, a.db, chi.URLParam(r, "id"), r.URL.Query().Get("expected_uid"))
 		}))
 		r.Post("/nodes/{id}/reset-traffic", wrap(func(w http.ResponseWriter, r *http.Request) (any, error) {
-			return a.change(r, `UPDATE nodes SET traffic_used_bytes=0,alert_80_sent=0,alert_98_sent=0,status=CASE status WHEN 'paused_quota' THEN 'active' ELSE status END WHERE id=?`, chi.URLParam(r, "id"))
+			return a.change(r, `UPDATE nodes SET traffic_used_bytes=0,alert_80_sent=0,alert_98_sent=0,status=CASE WHEN status='paused_quota' AND retiring_at=0 THEN 'active' ELSE status END WHERE id=?`, chi.URLParam(r, "id"))
 		}))
+		r.Post("/nodes/{id}/cancel-retire", wrap(a.cancelRetireNode))
 		r.Get("/nodes/{id}/install-cmd", wrap(a.install))
 		r.Post("/nodes/{id}/upgrade", wrap(a.upgrade))
 		r.Post("/nodes/upgrade-all", wrap(a.upgrade))

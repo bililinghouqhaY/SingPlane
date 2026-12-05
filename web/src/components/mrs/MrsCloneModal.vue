@@ -7,7 +7,7 @@ import { copyOverrides, copySections, copySource, fetchMrsDraft, type SectionId 
 import { useSecretLifetime } from '../../lib/secrets'
 import type { UserMRSOverride, UserMRSSummary } from '../../types'
 
-const props = defineProps<{ users: UserMRSSummary[]; target: UserMRSOverride; username: string; targetUid: string }>()
+const props = defineProps<{ variant?: 'mrs' | 'sub'; users: UserMRSSummary[]; target: UserMRSOverride; username: string; targetUid: string }>()
 const emit = defineEmits<{ close: []; apply: [value: UserMRSOverride] }>()
 const sources = computed(() => props.users.filter(item => item.uid && item.uid !== props.targetUid))
 const sourceUid = ref('')
@@ -28,7 +28,7 @@ watch([source, retry], async ([item], _, onCleanup) => {
   loading.value = !!item
   if (!item) return
   try {
-    const draft = await fetchMrsDraft(item.user_id, item.uid)
+    const draft = await fetchMrsDraft(item.user_id, item.uid, props.variant ?? 'mrs')
     if (active && current()) override.value = copySource(draft)
   } catch (e) {
     if (active && current()) error.value = errorText(e)

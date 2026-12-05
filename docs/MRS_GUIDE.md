@@ -17,6 +17,17 @@ sequenceDiagram
 
 普通订阅的格式参数只用于 `/sub/{sub_token}`。例如在该地址后加 `?format=singbox` 可下载 sing-box JSON，加 `?format=base64` 可下载 Base64 编码的节点链接列表。MRS 客户端始终用独立的 `/mrs/{mrs_token}` 获取 Mihomo 配置。两个令牌只能用于各自的入口。
 
+## 在哪个工作台编辑
+
+私有 `/admin` 中，“标准订阅”和 MRS Studio 分别管理普通订阅和 MRS 配置。打开任一工作台都会加载该工作台的当前全局模板。两处都可导入 YAML、编辑完整的 Mihomo DNS 字段，并为成员选择继承基线后局部覆写，或使用独立模板。DNS 编辑器可分别设置引导、常规、节点域名和直连域名解析服务器，以及 Hosts、Fake-IP 过滤和域名解析策略。
+
+| 工作台 | 首次载入与保存 | 客户端入口 |
+| --- | --- | --- |
+| 标准订阅工作台（Standard Subscription Studio） | 尚未保存基线时，自动读取现有的 `clash_template_yaml`。保存后使用标准订阅自己的基线与成员覆写，也可为 sing-box 配置面板路由。 | 普通订阅使用 `/sub/{sub_token}` |
+| MRS Studio | 载入已保存的 MRS 基线，首次使用时提供 MRS 默认模板。若要沿用现有 YAML，可在全局模板选择“导入 YAML”，预览后保存。 | MRS 配置使用 `/mrs/{mrs_token}`，其内置节点源再以该成员的 `sub_token` 请求普通订阅 |
+
+两个入口分别校验令牌。将令牌放入另一条路径或修改 `format` 参数，都无法切换到另一类订阅。
+
 ## 四层差异如何生效
 
 | 层 | 管理员设置什么 | 成员端看到什么 |

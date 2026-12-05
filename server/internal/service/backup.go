@@ -16,8 +16,27 @@ import (
 
 var mrsBackupKeys = []string{"mrs_global_config", "panel_domain", "sub_domain", "panel_proxy_group", "panel_node_filter", "panel_group_hidden", "mrs_global_updated_at"}
 
+var subBackupKeys = []string{"sub_global_config", "sub_global_updated_at", "clash_template_yaml", "sub_enable_ipv6", "sub_enable_fakeip", "panel_domain", "sub_domain", "panel_proxy_group", "panel_node_filter", "panel_group_hidden"}
+
 func mrsBackupKey(k string) bool {
 	return slices.Contains(mrsBackupKeys, k)
+}
+
+func subBackupKey(k string) bool {
+	return slices.Contains(subBackupKeys, k)
+}
+
+func scopeIncludesSetting(scope, k string) bool {
+	switch scope {
+	case "full":
+		return true
+	case "mrs":
+		return mrsBackupKey(k)
+	case "sub":
+		return subBackupKey(k)
+	default:
+		return false
+	}
 }
 
 func backupScope(scope string) (string, error) {
@@ -26,6 +45,8 @@ func backupScope(scope string) (string, error) {
 		return "full", nil
 	case "mrs":
 		return "mrs", nil
+	case "sub":
+		return "sub", nil
 	default:
 		return "", invalidBackup("unknown backup scope")
 	}
@@ -47,6 +68,10 @@ func captureBackup(ctx context.Context, tx *sql.Tx, scope string, now time.Time)
 		return nil, err
 	}
 	b := &Backup{Format: backupFormat, Scope: scope, CreatedAt: now.Unix(), Settings: map[string]string{}, Overrides: map[string]backupOverride{}}
+	if scope == "full" || scope == "sub" {
+		b.SubOverrides = map[string]backupOverride{}
+		b.hasSubOverrides = true
+	}
 	settings, err := db.Rows(ctx, tx, "SELECT key,value FROM system_settings")
 	if err != nil {
 		return nil, err
@@ -56,7 +81,7 @@ func captureBackup(ctx context.Context, tx *sql.Tx, scope string, now time.Time)
 		if k == "_sub_audit_key" {
 			continue
 		}
-		if scope == "full" || mrsBackupKey(k) {
+		if scopeIncludesSetting(scope, k) {
 			b.Settings[k] = row["value"].(string)
 		}
 	}
@@ -69,21 +94,45 @@ func captureBackup(ctx context.Context, tx *sql.Tx, scope string, now time.Time)
 			}
 		}
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT u.uid,m.enabled,m.mode,m.node_prefix,m.config_json,m.updated_at
+	if scope == "full" || scope == "mrs" {
+		rows, err := tx.QueryContext(ctx, `SELECT u.uid,m.enabled,m.mode,m.node_prefix,m.config_json,m.updated_at
  FROM user_mrs_configs m JOIN users u ON m.user_id=u.id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var uid string
-		var v backupOverride
-		if err = rows.Scan(&uid, &v.Enabled, &v.Mode, &v.Prefix, &v.Config, &v.UpdatedAt); err != nil {
+		if err != nil {
 			return nil, err
 		}
-		b.Overrides[uid] = v
+		defer rows.Close()
+		for rows.Next() {
+			var uid string
+			var v backupOverride
+			if err = rows.Scan(&uid, &v.Enabled, &v.Mode, &v.Prefix, &v.Config, &v.UpdatedAt); err != nil {
+				return nil, err
+			}
+			b.Overrides[uid] = v
+		}
+		if err = rows.Err(); err != nil {
+			return nil, err
+		}
 	}
-	return b, rows.Err()
+	if scope == "full" || scope == "sub" {
+		subRows, err := tx.QueryContext(ctx, `SELECT u.uid,m.enabled,m.mode,m.node_prefix,m.config_json,m.updated_at
+ FROM user_sub_configs m JOIN users u ON m.user_id=u.id`)
+		if err != nil {
+			return nil, err
+		}
+		defer subRows.Close()
+		for subRows.Next() {
+			var uid string
+			var v backupOverride
+			if err = subRows.Scan(&uid, &v.Enabled, &v.Mode, &v.Prefix, &v.Config, &v.UpdatedAt); err != nil {
+				return nil, err
+			}
+			b.SubOverrides[uid] = v
+		}
+		if err = subRows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return b, nil
 }
 
 type BackupSnapshot struct {
@@ -366,6 +415,12 @@ func (b *Backup) validateFull(ctx context.Context) error {
 			return invalidBackup("MRS override has unknown UID")
 		}
 	}
+	for uid := range b.SubOverrides {
+		var id int64
+		if err = tx.QueryRowContext(ctx, "SELECT id FROM users WHERE uid=?", uid).Scan(&id); err != nil {
+			return invalidBackup("standard subscription override has unknown UID")
+		}
+	}
 	return nil
 }
 
@@ -418,7 +473,8 @@ func (b *Backup) prepareFullRestore(ctx context.Context, tx *sql.Tx) error {
 func (b *Backup) apply(ctx context.Context, tx *sql.Tx, scope string) (BackupStats, []string, error) {
 	stats := BackupStats{}
 	warnings := []string{}
-	if scope == "full" {
+	switch scope {
+	case "full":
 		if err := b.prepareFullRestore(ctx, tx); err != nil {
 			return stats, nil, err
 		}
@@ -440,15 +496,21 @@ func (b *Backup) apply(ctx context.Context, tx *sql.Tx, scope string) (BackupSta
 		if _, err := tx.ExecContext(ctx, "DELETE FROM system_settings WHERE key<>'_sub_audit_key'"); err != nil {
 			return stats, nil, err
 		}
-	} else {
+	case "mrs":
 		for _, key := range mrsBackupKeys {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM system_settings WHERE key=?", key); err != nil {
+				return stats, nil, err
+			}
+		}
+	case "sub":
+		for _, key := range subBackupKeys {
 			if _, err := tx.ExecContext(ctx, "DELETE FROM system_settings WHERE key=?", key); err != nil {
 				return stats, nil, err
 			}
 		}
 	}
 	for key, value := range b.Settings {
-		if key == "_sub_audit_key" || (scope == "mrs" && !mrsBackupKey(key)) {
+		if key == "_sub_audit_key" || !scopeIncludesSetting(scope, key) {
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, "INSERT INTO system_settings(key,value) VALUES(?,?)", key, value); err != nil {
@@ -471,23 +533,49 @@ func (b *Backup) apply(ctx context.Context, tx *sql.Tx, scope string) (BackupSta
 			}
 		}
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM user_mrs_configs"); err != nil {
-		return stats, nil, err
-	}
-	for uid, v := range b.Overrides {
-		result, err := tx.ExecContext(ctx, `INSERT INTO user_mrs_configs(user_id,enabled,mode,node_prefix,config_json,updated_at)
+	if scope == "full" || scope == "mrs" {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM user_mrs_configs"); err != nil {
+			return stats, nil, err
+		}
+		for uid, v := range b.Overrides {
+			result, err := tx.ExecContext(ctx, `INSERT INTO user_mrs_configs(user_id,enabled,mode,node_prefix,config_json,updated_at)
  SELECT id,?,?,?,?,? FROM users WHERE uid=?`, v.Enabled, v.Mode, v.Prefix, v.Config, v.UpdatedAt, uid)
-		if err != nil {
-			return stats, nil, err
+			if err != nil {
+				return stats, nil, err
+			}
+			n, err := result.RowsAffected()
+			if err != nil {
+				return stats, nil, err
+			}
+			if n == 0 {
+				warnings = append(warnings, "Skipped unknown user UID "+uid)
+			}
+			stats.Overrides += int(n)
 		}
-		n, err := result.RowsAffected()
-		if err != nil {
-			return stats, nil, err
+	}
+	if scope == "full" || scope == "sub" {
+		if b.hasSubOverrides || len(b.SubOverrides) > 0 {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM user_sub_configs"); err != nil {
+				return stats, nil, err
+			}
+			for uid, v := range b.SubOverrides {
+				result, err := tx.ExecContext(ctx, `INSERT INTO user_sub_configs(user_id,enabled,mode,node_prefix,config_json,updated_at)
+ SELECT id,?,?,?,?,? FROM users WHERE uid=?`, v.Enabled, v.Mode, v.Prefix, v.Config, v.UpdatedAt, uid)
+				if err != nil {
+					return stats, nil, err
+				}
+				n, err := result.RowsAffected()
+				if err != nil {
+					return stats, nil, err
+				}
+				if n == 0 {
+					warnings = append(warnings, "Skipped unknown user UID "+uid)
+				}
+				stats.SubOverrides += int(n)
+			}
+		} else {
+			warnings = append(warnings, "Backup omits user_sub_configs; preserved existing standard subscription overrides")
 		}
-		if n == 0 {
-			warnings = append(warnings, "Skipped unknown user UID "+uid)
-		}
-		stats.Overrides += int(n)
 	}
 	return stats, warnings, nil
 }
@@ -504,11 +592,15 @@ func RestoreBackup(ctx context.Context, d *sql.DB, b *Backup, scope, by string) 
 	if scope == "" {
 		scope = b.Scope
 	}
-	if _, err := backupScope(scope); err != nil {
+	scope, err := backupScope(scope)
+	if err != nil {
 		return result, err
 	}
-	if scope == "full" && b.Scope == "mrs" {
-		return result, invalidBackup("MRS backup cannot restore full scope")
+	if b.Scope == "mrs" && scope != "mrs" {
+		return result, invalidBackup("MRS backup can only restore MRS scope")
+	}
+	if b.Scope == "sub" && scope != "sub" {
+		return result, invalidBackup("standard subscription backup can only restore sub scope")
 	}
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {

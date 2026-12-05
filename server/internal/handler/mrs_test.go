@@ -159,7 +159,7 @@ func TestMRSPortalStatusAndRotation(t *testing.T) {
 	j := me()
 	checkLinks(j, token, mrsToken)
 	member := j["user"].(map[string]any)
-	if len(j) != 14 || len(member) != 7 || member["username"] != "Alice" || len(j["passkeys"].([]any)) != 1 {
+	if len(j) != 15 || j["sub_enabled"] != true || len(member) != 7 || member["username"] != "Alice" || len(j["passkeys"].([]any)) != 1 {
 		t.Fatal("portal projections")
 	}
 	var summary struct {
@@ -236,7 +236,7 @@ func TestMRSPortalStatusAndRotation(t *testing.T) {
 	if err := d.QueryRow("SELECT sub_token,mrs_token FROM users WHERE id=1").Scan(&next, &nextMRS); err != nil {
 		t.Fatal(err)
 	}
-	if len(rot) != 10 || next == token || nextMRS == mrsToken || next == nextMRS {
+	if len(rot) != 11 || rot["sub_enabled"] != true || next == token || nextMRS == mrsToken || next == nextMRS {
 		t.Fatal("rotation")
 	}
 	checkLinks(rot, next, nextMRS)
@@ -329,6 +329,29 @@ func TestMRSGuardsAndPreviewOverrides(t *testing.T) {
 	}
 }
 
+func TestSubscriptionStudioSharedRoutingRevision(t *testing.T) {
+	c, _, recovery := setup(t)
+	login(c, recovery)
+	const standard = "/api/v1/admin/sub-config/global"
+	const mrs = "/api/v1/admin/mrs/global"
+	get := func(path string) map[string]any {
+		return jsonObject(t, c.call("GET", path, "", 200))
+	}
+	save := func(path string, draft map[string]any, domain string, status int) {
+		body := map[string]any{"config": draft["config"], "expected_updated_at": draft["updated_at"], "panel_domain": domain}
+		c.call("PUT", path, string(encodeJSON(t, body)), status)
+	}
+	subDraft, mrsDraft := get(standard), get(mrs)
+	save(standard, subDraft, "first.example", 200)
+	save(mrs, mrsDraft, "stale.example", 409)
+	subDraft = get(standard)
+	save(mrs, get(mrs), "second.example", 200)
+	save(standard, subDraft, "stale.example", 409)
+	subDraft = get(standard)
+	save(mrs, get(mrs), "second.example", 200)
+	save(standard, subDraft, "second.example", 200)
+}
+
 func TestMRSYAMLRequestLimits(t *testing.T) {
 	c, d, recovery := setup(t)
 	login(c, recovery)
@@ -385,7 +408,7 @@ func TestAdminSubscriptionLinkDisclosure(t *testing.T) {
 	c.call("GET", root+"/1/subscription-links?expected_uid=bob", "", 409)
 	c.call("GET", root+"/1/subscription-links?expected_uid=alice", "", 200)
 	j := links()
-	if len(j) != 3 || j["sub_url"] != "https://sub.example/sub/"+token || j["mrs_url"] != "https://sub.example/mrs/"+mrsToken || j["mrs_enabled"] != true {
+	if len(j) != 4 || j["sub_url"] != "https://sub.example/sub/"+token || j["sub_enabled"] != true || j["mrs_url"] != "https://sub.example/mrs/"+mrsToken || j["mrs_enabled"] != true {
 		t.Fatal("wrong subscription links")
 	}
 	c.call("GET", root+"/99/subscription-links", "", 404)

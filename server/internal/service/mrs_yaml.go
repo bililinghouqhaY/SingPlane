@@ -200,16 +200,25 @@ func ParseMRSYAML(raw string) (MRSConfig, []string, error) {
 		}
 		c.Rules = append(c.Rules, MRSRuleItem{true, category, line})
 	}
+	hasGitHubRule, hasJSDelivrRule := false, false
 	for _, name := range slices.Sorted(maps.Keys(w.RuleProviders)) {
 		p := w.RuleProviders[name]
 		if p.Type != "http" || p.URL == "" {
 			warnings = append(warnings, "Skipped non-HTTP rule provider: "+name)
 			continue
 		}
+		if strings.HasPrefix(p.URL, "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/") {
+			hasGitHubRule = true
+		} else if strings.HasPrefix(p.URL, "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/") {
+			hasJSDelivrRule = true
+		}
 		item := p.MRSRuleProvider
 		item.Name = name
 		item.Enabled = true
 		c.RuleProviders = append(c.RuleProviders, item)
+	}
+	if hasGitHubRule && !hasJSDelivrRule {
+		c.CDNMirror = "github"
 	}
 	// The editor exposes a subset of Mihomo. Warn on fields that cannot round-trip.
 	var represented map[string]any
@@ -234,6 +243,7 @@ func ParseMRSYAML(raw string) (MRSConfig, []string, error) {
 	}
 	// YAML merges have already expanded these anchor definitions.
 	delete(original, "rule-anchor")
+	delete(original, "x-singplane-curated")
 	warnings = append(warnings, unrepresented(original, represented, "")...)
 	if w.Mode != "" && w.Mode != "rule" {
 		warnings = append(warnings, "Imported profiles use rule mode")
@@ -286,7 +296,7 @@ func ruleTarget(line string) string {
 	return strings.TrimSpace(fields[i])
 }
 
-var publicMRSPath = regexp.MustCompile(`(?i)^geo/(geosite|geoip)/[a-z0-9_@-][a-z0-9._@-]*\.mrs$`)
+var publicMRSPath = regexp.MustCompile(`(?i)^geo/(geosite|geoip)/[a-z0-9_@-][a-z0-9._@!-]*\.mrs$`)
 
 func ruleMirror(raw, mirror string) string {
 	const github = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/"
@@ -385,7 +395,7 @@ func ParseClashTemplate(raw string) (map[string]any, error) {
 	return doc, err
 }
 
-func validateClientHTTPSURL(raw string, allowEmpty bool) error {
+func validateClientURL(raw string, allowEmpty, allowHTTP bool) error {
 	if raw == "" {
 		if allowEmpty {
 			return nil
@@ -393,7 +403,11 @@ func validateClientHTTPSURL(raw string, allowEmpty bool) error {
 		return errors.New("requires an HTTPS URL")
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+	schemeOK := err == nil && (u.Scheme == "https" || (allowHTTP && u.Scheme == "http"))
+	if !schemeOK || u.Hostname() == "" {
+		if allowHTTP {
+			return errors.New("requires an HTTP or HTTPS URL")
+		}
 		return errors.New("requires an HTTPS URL")
 	}
 	if port := u.Port(); port != "" {
@@ -415,12 +429,20 @@ func validateClientHTTPSURL(raw string, allowEmpty bool) error {
 	return nil
 }
 
+func validateClientHTTPSURL(raw string, allowEmpty bool) error {
+	return validateClientURL(raw, allowEmpty, false)
+}
+
+func validateClientProbeURL(raw string, allowEmpty bool) error {
+	return validateClientURL(raw, allowEmpty, true)
+}
+
 func validateProviders(proxy []MRSProxyProvider, rules []MRSRuleProvider) error {
 	for _, p := range proxy {
 		if err := validateClientHTTPSURL(p.URL, false); err != nil {
 			return fmt.Errorf("provider %q %w", p.Name, err)
 		}
-		if err := validateClientHTTPSURL(p.HealthCheckURL, true); err != nil {
+		if err := validateClientProbeURL(p.HealthCheckURL, true); err != nil {
 			return fmt.Errorf("provider %q health_check_url %w", p.Name, err)
 		}
 	}
@@ -434,7 +456,7 @@ func validateProviders(proxy []MRSProxyProvider, rules []MRSRuleProvider) error 
 
 func validateGroupURLs(groups []MRSProxyGroup) error {
 	for _, g := range groups {
-		if err := validateClientHTTPSURL(g.URL, true); err != nil {
+		if err := validateClientProbeURL(g.URL, true); err != nil {
 			return fmt.Errorf("proxy group %q url %w", g.Name, err)
 		}
 	}
@@ -482,7 +504,7 @@ func (r MRSPreviewRequest) validateDrafts() error {
 			if err := c.checkLimits(); err != nil {
 				return err
 			}
-			if err := validateClientHTTPSURL(c.BuiltinProvider.HealthCheckURL, true); err != nil {
+			if err := validateClientProbeURL(c.BuiltinProvider.HealthCheckURL, true); err != nil {
 				return fmt.Errorf("builtin provider health_check_url %w", err)
 			}
 			if err := validateClientHTTPSURL(c.Basic.GeoxMMDB, true); err != nil {
@@ -570,7 +592,7 @@ func mrsDocument(c MRSConfig, providerURL string, redact bool) (map[string]any, 
 	if err := validateGroupURLs(c.ProxyGroups); err != nil {
 		return nil, err
 	}
-	if err := validateClientHTTPSURL(c.BuiltinProvider.HealthCheckURL, true); err != nil {
+	if err := validateClientProbeURL(c.BuiltinProvider.HealthCheckURL, true); err != nil {
 		return nil, fmt.Errorf("builtin provider health_check_url %w", err)
 	}
 	if err := validateClientHTTPSURL(c.Basic.GeoxMMDB, true); err != nil {

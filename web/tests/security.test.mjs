@@ -100,7 +100,7 @@ test('managed relay editor previews the transport and effective NAT destination'
   assert.doesNotMatch(await render({ relay_node_id: null }), /中转节点自动转发/)
 })
 
-async function withAdminView(view, fetch, check) {
+async function withAdminView(view, fetch, check, props = {}) {
   const { default: component } = await vite.ssrLoadModule('/src/views/' + view + '.vue')
   const originalFetch = globalThis.fetch
   const window = Object.assign(new EventTarget(), {
@@ -110,7 +110,7 @@ async function withAdminView(view, fetch, check) {
   Object.assign(globalThis, { fetch, window, document: new EventTarget() })
   const app = createRenderer({
     createElement: () => ({}), insert() {}, remove() {}, parentNode() {}, nextSibling() {},
-  }).createApp({ ...component, render: () => h('div') })
+  }).createApp({ ...component, render: () => h('div') }, props)
   app.provide(ssrContextKey, {})
   try {
     const state = app.mount({}).$.setupState
@@ -220,6 +220,84 @@ test('installer open, Realm toggle and token copy bind the displayed node code',
     assert.equal(state.install, null)
     const base = '/api/v1/admin/nodes/3/install-cmd?expected_code=fixture%2F%2B1'
     assert.deepEqual(requests, [base, base + '&with_realm=1', base + '&with_realm=1', base])
+  })
+})
+
+test('node retirement can be cancelled and force deletion requires explicit confirmation', async () => {
+  const node = { id: 3, code: 'edge-1', name: 'Edge' }
+  const path = '/api/v1/admin/nodes/3'
+  const writes = []
+  await withAdminView('NodesView', async (url, options) => {
+    if (options.method === 'GET') return Response.json({ items: [node] })
+    writes.push([options.method, url])
+    return Response.json({ retiring: url === path })
+  }, async state => {
+    const flush = () => new Promise(resolve => setImmediate(resolve))
+    globalThis.confirm = () => true
+    try {
+      state.act(node, true)
+      await flush()
+    } finally {
+      delete globalThis.confirm
+    }
+    assert.match(state.retireBanner, /安全退役/)
+    state.cancelRetire(node)
+    await flush()
+    assert.equal(state.retireBanner, '')
+    state.openForceRetire(node)
+    state.submitForceRetire()
+    assert.deepEqual(writes, [['DELETE', path], ['POST', path + '/cancel-retire']])
+    state.forceRetireConfirmed = true
+    state.submitForceRetire()
+    await flush()
+    assert.deepEqual(writes.at(-1), ['DELETE', path + '?force=1'])
+    assert.equal(state.forceRetireNode, null)
+  })
+})
+
+test('Standard Subscription Studio scopes its snapshot, loads the displayed UID and redacts its preview', async () => {
+  const base = '/api/v1/admin/sub-config'
+  const member = { user_id: 2, uid: 'fixture/+2', username: 'fixture', mode: 'inherit', node_prefix: 'Edge' }
+  const requests = []
+  await withAdminView('MrsView', async (url, options) => {
+    requests.push([url, options.method, options.body && JSON.parse(options.body)])
+    if (url === base + '/global') return Response.json({ config: { builtin_provider: {} } })
+    if (url === base + '/users') return Response.json({ items: [member] })
+    if (url === base + '/users/2?expected_uid=fixture%2F%2B2') return Response.json({ ...member, override: {} })
+    if (url === base + '/preview') return Response.json({ yaml: 'proxies: [{name: node, type: direct, credential: private-fixture}]' })
+    if (url === '/api/v1/admin/backups/snapshots') return Response.json({})
+    throw new Error('Unexpected request ' + url)
+  }, async state => {
+    await state.saveSnapshot()
+    assert.deepEqual(requests.at(-1), ['/api/v1/admin/backups/snapshots', 'POST', { label: '标准订阅 快照', scope: 'sub' }])
+    await state.switchScope(2)
+    assert.equal(state.user.uid, member.uid)
+    await state.showPreview()
+    const [url, method, payload] = requests.at(-1)
+    assert.deepEqual([url, method], [base + '/preview', 'POST'])
+    assert.equal(payload.expected_uid, member.uid)
+    assert.equal(payload.node_prefix, 'Edge')
+    assert.equal(payload.redact_token, true)
+    assert.doesNotMatch(state.preview.yaml, /private-fixture/)
+  }, { variant: 'sub' })
+})
+
+test('snapshot download rejects a short passphrase and clears secrets when the session ends', async () => {
+  const requests = []
+  await withAdminView('BackupsView', async url => {
+    requests.push(url)
+    return Response.json({ items: [] })
+  }, async state => {
+    assert.deepEqual(state.restoreScopes('sub'), ['sub'])
+    state.exportPass = 'short'
+    state.openAction({ id: 3, scope: 'sub' }, 'download')
+    assert.equal(state.snapshotDownloadPass, 'short')
+    await state.applyAction()
+    assert.deepEqual(requests, ['/api/v1/admin/backups/snapshots'])
+    window.dispatchEvent(new Event('singplane-session-ended'))
+    assert.equal(state.pending, undefined)
+    assert.equal(state.exportPass, '')
+    assert.equal(state.snapshotDownloadPass, '')
   })
 })
 
@@ -380,6 +458,17 @@ test('member rotation confirms one scope, refreshes both link pairs and masks th
       assert.equal(state.data[otherUrl], previous)
     }
     assert.deepEqual(state.subscriptions.map(item => item.id), ['sub', 'mrs'])
+    profile.sub_enabled = false
+    await state.load()
+    assert.equal(state.subscriptions[0].disabled, true)
+    assert.deepEqual(state.qrTargets(profile).map(target => target.id), ['mrs'])
+    const writeCount = writes.length
+    await state.rotate('sub')
+    assert.equal(writes.length, writeCount)
+    state.subscriptionAction('sub', 'reveal')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(state.revealed, undefined)
+    assert.match(notice.value.message, /标准订阅已由管理员停用/)
     profile.mrs_url = ''
     await state.load()
     assert.deepEqual(state.subscriptions.map(item => item.id), ['sub'])

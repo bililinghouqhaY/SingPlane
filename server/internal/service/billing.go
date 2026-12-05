@@ -135,13 +135,13 @@ func (b Billing) Sync(ctx context.Context, token string, r Report, now time.Time
 		}
 	}
 	var arch, desiredVersion, desiredAgentVersion, status string
-	var probeRequestedAt int64
+	var probeRequestedAt, retiringAt int64
 	err = tx.QueryRowContext(ctx, `UPDATE nodes SET current_config_hash=?,agent_version=?,last_seen_at=?,last_error=?,last_mem_rss_kb=?,last_tcp_conns=?,last_udp_conns=?,core_alive=?,
 		core_version=coalesce(nullif(?,''), core_version),
 		arch=CASE WHEN ? IN ('amd64','arm64') THEN ? ELSE arch END
-		WHERE id=? RETURNING arch,desired_core_version,desired_agent_version,status,probe_requested_at`,
+		WHERE id=? RETURNING arch,desired_core_version,desired_agent_version,status,probe_requested_at,retiring_at`,
 		r.Hash, r.Version, now.Unix(), r.Error, r.Stats.Memory, clampConnectionCount(r.Stats.TCPConns), clampConnectionCount(r.Stats.UDPConns), r.Stats.Alive,
-		r.Stats.CoreVersion, r.Stats.Arch, r.Stats.Arch, node).Scan(&arch, &desiredVersion, &desiredAgentVersion, &status, &probeRequestedAt)
+		r.Stats.CoreVersion, r.Stats.Arch, r.Stats.Arch, node).Scan(&arch, &desiredVersion, &desiredAgentVersion, &status, &probeRequestedAt, &retiringAt)
 	if err != nil {
 		return reply, err
 	}
@@ -175,16 +175,27 @@ func (b Billing) Sync(ctx context.Context, token string, r Report, now time.Time
 	if reply.NeedSync {
 		reply.State = &state
 	}
-	if r.Stats.CoreVersion != "" && status != "disabled" {
+	if r.Stats.CoreVersion != "" && status != "disabled" && retiringAt == 0 {
 		reply.CoreUpdate, err = coreUpdateFor(ctx, tx, r.Stats.CoreVersion, desiredVersion, arch)
 		if err != nil {
 			return Reply{}, err
 		}
 	}
-	if r.Version != "" && status != "disabled" {
+	if r.Version != "" && status != "disabled" && retiringAt == 0 {
 		reply.AgentUpdate, err = OfferAgentUpdate(ctx, tx, arch, r.Version, desiredAgentVersion)
 		if err != nil {
 			return Reply{}, err
+		}
+	}
+	if retiringAt > 0 && len(state.Inbounds) == 0 && len(state.Relays) == 0 && r.Hash == hash {
+		var endpointRefs int
+		if err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM endpoints WHERE physical_node_id=? OR relay_node_id=?", node, node).Scan(&endpointRefs); err != nil {
+			return Reply{}, err
+		}
+		if endpointRefs == 0 {
+			if _, err = tx.ExecContext(ctx, "DELETE FROM nodes WHERE id=?", node); err != nil {
+				return Reply{}, err
+			}
 		}
 	}
 	if err = tx.Commit(); err != nil {

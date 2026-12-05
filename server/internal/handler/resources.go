@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -20,6 +21,7 @@ import (
 	"singplane/server/internal/service"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 type resource struct{ list, create, update string }
@@ -159,6 +161,18 @@ func dbError(err error) error {
 	return err
 }
 
+func validAgentComponent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r == '#' || r == '>' || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
 func validCertificatePEM(raw string) bool {
 	if raw == "" {
 		return true
@@ -249,9 +263,22 @@ func (a *API) save(r *http.Request, table string, s resource, create bool) (any,
 				return nil, bad(err.Error())
 			}
 			fields[k] = normalized
+		case "uid":
+			raw, ok := v.(string)
+			if !ok || !validAgentComponent(raw) {
+				return nil, bad("uid must be non-empty and cannot contain '#', '>', or control characters")
+			}
+		case "tag_suffix":
+			raw, ok := v.(string)
+			if !ok || !validAgentComponent(raw) {
+				return nil, bad("tag_suffix must be non-empty and cannot contain '#', '>', or control characters")
+			}
 		case "inbound_tag":
 			raw, ok := v.(string)
-			if !ok || strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw)), "singplane-relay-") {
+			if !ok || !validAgentComponent(raw) {
+				return nil, bad("inbound_tag must be non-empty and cannot contain '#', '>', or control characters")
+			}
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw)), "singplane-relay-") {
 				return nil, bad("inbound_tag cannot use reserved singplane-relay- prefix")
 			}
 		case "rate_multiplier":
@@ -303,6 +330,15 @@ func (a *API) save(r *http.Request, table string, s resource, create bool) (any,
 		if table == "users" && !create {
 			if _, err := db.UserUID(r.Context(), tx, chi.URLParam(r, "id"), r.URL.Query().Get("expected_uid")); err != nil {
 				return nil, err
+			}
+		}
+		if table == "nodes" && !create && fields["status"] == "active" {
+			var retiringAt int64
+			if err := tx.QueryRowContext(r.Context(), "SELECT retiring_at FROM nodes WHERE id=?", chi.URLParam(r, "id")).Scan(&retiringAt); err != nil {
+				return nil, err
+			}
+			if retiringAt > 0 {
+				return nil, apiError{409, "cannot activate a retiring node; cancel retirement first"}
 			}
 		}
 		q = tx
@@ -379,6 +415,18 @@ func validateEndpointRelay(r *http.Request, tx *sql.Tx, fields db.Record, create
 		current = rows[0]
 	}
 	maps.Copy(current, fields)
+	for _, nodeKey := range []string{"physical_node_id", "relay_node_id"} {
+		if nodeID := current[nodeKey]; nodeID != nil {
+			var retiringAt int64
+			err := tx.QueryRowContext(r.Context(), "SELECT retiring_at FROM nodes WHERE id=?", nodeID).Scan(&retiringAt)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if err == nil && retiringAt > 0 {
+				return apiError{409, "cannot assign endpoint to a retiring node"}
+			}
+		}
+	}
 	if current["relay_node_id"] == nil {
 		fields["relay_managed"], fields["relay_target_host"], fields["relay_target_port"] = 0, "", 0
 		fields["relay_listen_port"] = 0
@@ -501,7 +549,7 @@ func (a *API) calibrate(r *http.Request, tx *sql.Tx, table string, fields db.Rec
 		rows, err = db.Rows(ctx, tx, `UPDATE nodes SET
 			alert_80_sent=CASE WHEN traffic_quota_bytes=0 OR traffic_used_bytes < traffic_quota_bytes-traffic_quota_bytes/5 THEN 0 ELSE alert_80_sent END,
 			alert_98_sent=CASE WHEN `+belowPause+` THEN 0 ELSE alert_98_sent END,
-			status=CASE WHEN status='paused_quota' AND ? AND (`+belowPause+`) THEN 'active' WHEN status='active' AND NOT (`+belowPause+`) THEN 'paused_quota' ELSE status END
+			status=CASE WHEN status='paused_quota' AND retiring_at=0 AND ? AND (`+belowPause+`) THEN 'active' WHEN status='active' AND NOT (`+belowPause+`) THEN 'paused_quota' ELSE status END
 			WHERE id=? RETURNING *`, fields["status"] != "paused_quota", id)
 	} else {
 		const belowLimit = "traffic_limit_bytes=0 OR upload_bytes+download_bytes < traffic_limit_bytes"
@@ -527,6 +575,69 @@ func (a *API) calibrate(r *http.Request, tx *sql.Tx, table string, fields db.Rec
 	}
 	return res, tx.Commit()
 }
+func (a *API) deleteNode(r *http.Request) (any, error) {
+	ctx, id := r.Context(), chi.URLParam(r, "id")
+	forceParam := r.URL.Query().Get("force")
+	force := forceParam == "1" || forceParam == "true"
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var nodeID, lastSeenAt, retiringAt int64
+	var status, currentConfigHash string
+	if err := tx.QueryRowContext(ctx, "SELECT id,status,last_seen_at,current_config_hash,retiring_at FROM nodes WHERE id=?", id).
+		Scan(&nodeID, &status, &lastSeenAt, &currentConfigHash, &retiringAt); err != nil {
+		return nil, err
+	}
+	var endpointRefs int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM endpoints WHERE physical_node_id=? OR relay_node_id=?", nodeID, nodeID).Scan(&endpointRefs); err != nil {
+		return nil, err
+	}
+	if endpointRefs > 0 {
+		return nil, apiError{409, "node still referenced by endpoints; remove or reassign endpoints first"}
+	}
+	emptyHash, err := service.EmptyConfigHash(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	if force {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM nodes WHERE id=?", nodeID); err != nil {
+			return nil, dbError(err)
+		}
+		return db.Record{"ok": true, "deleted": true, "forced": true, "retiring": false}, tx.Commit()
+	}
+	if lastSeenAt == 0 || (retiringAt > 0 && currentConfigHash == emptyHash) {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM nodes WHERE id=?", nodeID); err != nil {
+			return nil, dbError(err)
+		}
+		return db.Record{"ok": true, "deleted": true, "retiring": false}, tx.Commit()
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE nodes SET status='disabled', retiring_at=CASE WHEN retiring_at>0 THEN retiring_at ELSE unixepoch() END WHERE id=?", nodeID); err != nil {
+		return nil, dbError(err)
+	}
+	return db.Record{"ok": true, "deleted": false, "retiring": true, "status": "retiring"}, tx.Commit()
+}
+
+func (a *API) cancelRetireNode(_ http.ResponseWriter, r *http.Request) (any, error) {
+	ctx, id := r.Context(), chi.URLParam(r, "id")
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var retiringAt int64
+	if err := tx.QueryRowContext(ctx, "SELECT retiring_at FROM nodes WHERE id=?", id).Scan(&retiringAt); err != nil {
+		return nil, err
+	}
+	if retiringAt > 0 {
+		if _, err := tx.ExecContext(ctx, "UPDATE nodes SET retiring_at=0 WHERE id=? AND retiring_at>0", id); err != nil {
+			return nil, dbError(err)
+		}
+	}
+	return db.Record{"ok": true}, tx.Commit()
+}
+
 func (a *API) deleteUser(r *http.Request) (any, error) {
 	ctx, id := r.Context(), chi.URLParam(r, "id")
 	tx, err := a.db.BeginTx(ctx, nil)
@@ -578,14 +689,49 @@ func (a *API) change(r *http.Request, stmt string, args ...any) (any, error) {
 	}
 	return db.Record{"ok": true}, nil
 }
+
+type rotateTokensRequest struct {
+	Scope       string
+	ExpectedUID string
+}
+
+func decodeRotateTokensRequest(r *http.Request) (rotateTokensRequest, error) {
+	body := &struct {
+		Scope       *string `json:"scope"`
+		ExpectedUID *string `json:"expected_uid"`
+	}{Scope: new(string)}
+	if err := decodeBody(r, &body, true); err != nil {
+		return rotateTokensRequest{}, err
+	}
+	if body == nil || body.Scope == nil {
+		return rotateTokensRequest{}, bad("expected an object with an optional string scope")
+	}
+	scope := *body.Scope
+	if scope == "" {
+		scope = "both"
+	}
+	if scope != "sub" && scope != "mrs" && scope != "both" {
+		return rotateTokensRequest{}, bad("scope must be sub, mrs, or both")
+	}
+	var expectedUID string
+	if body.ExpectedUID != nil {
+		expectedUID = *body.ExpectedUID
+	}
+	return rotateTokensRequest{Scope: scope, ExpectedUID: expectedUID}, nil
+}
+
 func (a *API) rotate(w http.ResponseWriter, r *http.Request) (any, error) {
+	req, err := decodeRotateTokensRequest(r)
+	if err != nil {
+		return nil, err
+	}
 	tx, err := a.db.BeginTx(r.Context(), nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 	id := chi.URLParam(r, "id")
-	tokens, err := rotateTokens(r, tx, id, "")
+	tokens, err := rotateTokensBody(r.Context(), tx, id, "", req)
 	if err != nil {
 		return nil, err
 	}
@@ -601,28 +747,26 @@ func (a *API) rotate(w http.ResponseWriter, r *http.Request) (any, error) {
 }
 
 func rotateTokens(r *http.Request, tx *sql.Tx, id any, memberUID string) (db.Record, error) {
-	body := &struct {
-		Scope       *string `json:"scope"`
-		ExpectedUID *string `json:"expected_uid"`
-	}{Scope: new(string)}
-	if err := decodeBody(r, &body, true); err != nil {
+	req, err := decodeRotateTokensRequest(r)
+	if err != nil {
 		return nil, err
 	}
-	if body == nil || body.Scope == nil {
-		return nil, bad("expected an object with an optional string scope")
-	}
-	if body.ExpectedUID != nil && *body.ExpectedUID != "" {
+	return rotateTokensBody(r.Context(), tx, id, memberUID, req)
+}
+
+func rotateTokensBody(ctx context.Context, tx *sql.Tx, id any, memberUID string, req rotateTokensRequest) (db.Record, error) {
+	if req.ExpectedUID != "" {
 		actualUID := memberUID
 		if actualUID == "" {
-			if err := tx.QueryRowContext(r.Context(), "SELECT uid FROM users WHERE id=?", id).Scan(&actualUID); err != nil {
+			if err := tx.QueryRowContext(ctx, "SELECT uid FROM users WHERE id=?", id).Scan(&actualUID); err != nil {
 				return nil, err
 			}
 		}
-		if *body.ExpectedUID != actualUID {
+		if req.ExpectedUID != actualUID {
 			return nil, apiError{409, "user identity has changed"}
 		}
 	}
-	scope := *body.Scope
+	scope := req.Scope
 	if scope == "" {
 		scope = "both"
 	}
@@ -631,14 +775,14 @@ func rotateTokens(r *http.Request, tx *sql.Tx, id any, memberUID string) (db.Rec
 	}
 	tokens := db.Record{}
 	if scope == "sub" || scope == "both" {
-		token, err := service.RotateSubToken(r.Context(), tx, id)
+		token, err := service.RotateSubToken(ctx, tx, id)
 		if err != nil {
 			return nil, err
 		}
 		tokens["sub_token"] = token
 	}
 	if scope == "mrs" || scope == "both" {
-		token, err := db.RotateMRSToken(r.Context(), tx, id)
+		token, err := db.RotateMRSToken(ctx, tx, id)
 		if err != nil {
 			return nil, err
 		}

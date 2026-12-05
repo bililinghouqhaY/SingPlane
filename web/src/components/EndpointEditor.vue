@@ -224,8 +224,12 @@ function save() {
             /></label
           ><label>ALPN<input v-model="form.tls_alpn" :placeholder="form.protocol === 'anytls' ? 'h2,http/1.1' : 'h3'" /></label
           ><label class="check-row"
-            ><input type="checkbox" v-model="form.skip_cert_verify" />跳过证书验证</label
-          ><p v-if="form.tls_cert_pem && !form.skip_cert_verify" class="fine full">订阅将自动注入证书 SHA-256 指纹固定验证</p
+            ><input type="checkbox" v-model="form.skip_cert_verify" />跳过证书验证（有效证书优先）</label
+          ><p v-if="form.tls_cert_pem.trim()" class="fine full">{{
+            form.protocol === 'anytls'
+              ? '证书指纹/证书固定在 Mihomo 与 sing-box 订阅中生效；启用证书固定后，不支持证书固定的通用 URI / Base64 订阅会自动省略该线路以避免降级为跳过验证。'
+              : '订阅将自动注入证书 SHA-256 指纹固定验证'
+          }}</p
           >
         </template>
         <template v-if="form.protocol === 'anytls'">

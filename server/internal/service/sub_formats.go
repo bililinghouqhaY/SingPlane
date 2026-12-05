@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -55,39 +56,6 @@ func BuildSubscriptionLinks(baseURL, subToken string) map[string]string {
 	}
 }
 
-// Select the whole user row so older databases can omit the AnyTLS password column.
-func formattedSubscriptionUser(ctx context.Context, tx *sql.Tx, token string, now int64) (db.Record, error) {
-	users, err := db.Rows(ctx, tx, "SELECT * FROM users WHERE sub_token=?", token)
-	if err != nil {
-		return nil, err
-	}
-	if len(users) == 0 {
-		var raw string
-		if err := tx.QueryRowContext(ctx, "SELECT value FROM system_settings WHERE key='legacy_tier_tokens'").Scan(&raw); err != nil {
-			return nil, err
-		}
-		var aliases map[string]legacyUser
-		if err := json.Unmarshal([]byte(raw), &aliases); err != nil {
-			return nil, err
-		}
-		alias, ok := aliases[token]
-		if !ok {
-			return nil, ErrSubscription
-		}
-		users, err = db.Rows(ctx, tx, "SELECT * FROM users WHERE uid=? AND tier=? AND NOT EXISTS(SELECT 1 FROM users WHERE mrs_token<>'' AND mrs_token=?)", alias.UID, alias.Tier, token)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if len(users) == 0 || users[0]["status"] != "active" {
-		return nil, ErrSubscription
-	}
-	if expiry := users[0]["expire_at"].(int64); expiry > 0 && expiry <= now {
-		return nil, ErrSubscription
-	}
-	return users[0], nil
-}
-
 func SubscriptionFormatted(ctx context.Context, d *sql.DB, token, format string, now int64) (FormattedSubscription, error) {
 	var result FormattedSubscription
 	format, err := NormalizeSubFormat(format)
@@ -102,33 +70,21 @@ func SubscriptionFormatted(ctx context.Context, d *sql.DB, token, format string,
 		sub.Headers.Set("Profile-Title", "SingPlane")
 		return FormattedSubscription{sub.YAML, "text/yaml; charset=utf-8", sub.Headers}, nil
 	}
-	if token == "" {
-		return result, ErrSubscription
-	}
-	tx, err := d.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	snap, err := loadStandardSubscription(ctx, d, token, now)
 	if err != nil {
 		return result, err
 	}
-	defer tx.Rollback()
-	user, err := formattedSubscriptionUser(ctx, tx, token, now)
-	if err != nil {
-		return result, err
-	}
+	user, endpoints, settings := snap.user, snap.endpoints, snap.settings
 	tier := user["tier"].(string)
-	endpoints, err := db.Rows(ctx, tx, "SELECT e.*"+activeEndpoints+" AND e.allow_"+tier+"=1 ORDER BY e.sort_order,e.id")
-	if err != nil {
-		return result, err
-	}
-	if err = tx.Commit(); err != nil {
-		return result, err
-	}
 	if format == "singbox" {
-		result.Body, err = singboxProfile(user, endpoints)
+		result.Body, err = singboxProfile(user, endpoints, settings)
 		result.ContentType = "application/json; charset=utf-8"
 	} else {
 		lines := make([]string, 0, len(endpoints))
 		for _, e := range endpoints {
-			lines = append(lines, endpointURI(user, e))
+			if line, ok := endpointURI(user, e); ok {
+				lines = append(lines, line)
+			}
 		}
 		result.Body = []byte(strings.Join(lines, "\n"))
 		if format == "base64" {
@@ -168,7 +124,8 @@ func endpointALPN(e db.Record) []string {
 }
 
 func endpointCertificate(e db.Record) *x509.Certificate {
-	block, _ := pem.Decode([]byte(e["tls_cert_pem"].(string)))
+	raw, _ := e["tls_cert_pem"].(string)
+	block, _ := pem.Decode([]byte(raw))
 	if block == nil || block.Type != "CERTIFICATE" {
 		return nil
 	}
@@ -176,8 +133,42 @@ func endpointCertificate(e db.Record) *x509.Certificate {
 	return cert
 }
 
-func endpointURI(user, e db.Record) string {
+type endpointTLSPolicy struct {
+	cert     *x509.Certificate
+	pinSHA   string
+	insecure bool
+}
+
+func resolveEndpointTLSPolicy(e db.Record) endpointTLSPolicy {
+	if cert := endpointCertificate(e); cert != nil {
+		digest := sha256.Sum256(cert.Raw)
+		return endpointTLSPolicy{
+			cert:     cert,
+			pinSHA:   hex.EncodeToString(digest[:]),
+			insecure: false,
+		}
+	}
+	return endpointTLSPolicy{
+		insecure: anyTLSFlag(e["skip_cert_verify"]),
+	}
+}
+
+// endpointSupportsURIFormat reports whether an endpoint's TLS verification policy
+// can be faithfully expressed in plain URI / Base64 exports without weakening
+// certificate pinning (e.g. standard anytls:// URIs lack universal cert pinning).
+func endpointSupportsURIFormat(e db.Record) bool {
+	if e["protocol"] == "anytls" && resolveEndpointTLSPolicy(e).cert != nil {
+		return false
+	}
+	return true
+}
+
+func endpointURI(user, e db.Record) (string, bool) {
+	if !endpointSupportsURIFormat(e) {
+		return "", false
+	}
 	protocol := e["protocol"].(string)
+	policy := resolveEndpointTLSPolicy(e)
 	query := url.Values{}
 	if sni := e["tls_sni"].(string); sni != "" {
 		query.Set("sni", sni)
@@ -201,7 +192,7 @@ func endpointURI(user, e db.Record) string {
 			query.Set("allowInsecure", "1")
 		}
 	} else {
-		if e["skip_cert_verify"] == int64(1) {
+		if policy.insecure {
 			query.Set("insecure", "1")
 		}
 		if protocol == "hysteria2" {
@@ -209,9 +200,8 @@ func endpointURI(user, e db.Record) string {
 				query.Set("obfs", obfs)
 				query.Set("obfs-password", e["hy2_obfs_password"].(string))
 			}
-			if cert := endpointCertificate(e); cert != nil {
-				digest := sha256.Sum256(cert.Raw)
-				query.Set("pinSHA256", hex.EncodeToString(digest[:]))
+			if policy.cert != nil {
+				query.Set("pinSHA256", policy.pinSHA)
 				query.Del("insecure")
 			}
 		}
@@ -219,10 +209,11 @@ func endpointURI(user, e db.Record) string {
 	host := strings.Trim(e["client_host"].(string), "[]")
 	uri := url.URL{Scheme: protocol, User: url.User(endpointCredential(user, e)),
 		Host: net.JoinHostPort(host, strconv.FormatInt(e["client_port"].(int64), 10)), RawQuery: query.Encode(), Fragment: e["name"].(string)}
-	return uri.String()
+	return uri.String(), true
 }
 
 func singboxEndpoint(user, e db.Record, tag string) db.Record {
+	policy := resolveEndpointTLSPolicy(e)
 	tls := db.Record{"enabled": true, "server_name": e["tls_sni"], "insecure": e["skip_cert_verify"] == int64(1)}
 	if names := endpointALPN(e); len(names) > 0 {
 		tls["alpn"] = names
@@ -239,8 +230,9 @@ func singboxEndpoint(user, e db.Record, tag string) db.Record {
 		return out
 	}
 	out["password"] = credential
-	if cert := endpointCertificate(e); cert != nil {
-		tls["certificate"] = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}))
+	tls["insecure"] = policy.insecure
+	if policy.cert != nil {
+		tls["certificate"] = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: policy.cert.Raw}))
 		tls["insecure"] = false
 	}
 	if e["protocol"] == "anytls" {
@@ -254,7 +246,7 @@ func singboxEndpoint(user, e db.Record, tag string) db.Record {
 	return out
 }
 
-func singboxProfile(user db.Record, endpoints []db.Record) ([]byte, error) {
+func singboxProfile(user db.Record, endpoints []db.Record, settings map[string]string) ([]byte, error) {
 	selector := db.Record{"type": "selector", "tag": "SingPlane"}
 	auto := db.Record{"type": "urltest", "tag": "auto", "url": healthCheckURL, "interval": "3m"}
 	outbounds := []db.Record{selector, auto}
@@ -276,14 +268,32 @@ func singboxProfile(user db.Record, endpoints []db.Record) ([]byte, error) {
 	}
 	auto["outbounds"] = names
 	outbounds = append(outbounds, db.Record{"type": "direct", "tag": "direct"})
+	rules := []db.Record{
+		{"action": "sniff"}, {"protocol": "dns", "action": "hijack-dns"},
+	}
+	if host := settings["sub_domain"]; host != "" {
+		rules = append(rules, db.Record{"domain": []string{host}, "action": "route", "outbound": "direct"})
+	}
+	if panel := settings["panel_domain"]; panel != "" {
+		panelOutbound := ""
+		if expr, err := regexp.Compile(panelSetting(settings, "panel_node_filter")); err == nil {
+			for _, tag := range names {
+				if tag != "direct" && expr.MatchString(tag) {
+					panelOutbound = tag
+					break
+				}
+			}
+		}
+		if panelOutbound != "" {
+			rules = append(rules, db.Record{"domain": []string{panel}, "action": "route", "outbound": panelOutbound})
+		}
+	}
+	rules = append(rules, db.Record{"ip_is_private": true, "action": "route", "outbound": "direct"})
 	return json.MarshalIndent(db.Record{
 		"log":       db.Record{"level": "warn"},
 		"dns":       db.Record{"servers": []db.Record{{"type": "local", "tag": "local"}}},
 		"inbounds":  []db.Record{{"type": "mixed", "listen": "127.0.0.1", "listen_port": 7890}},
 		"outbounds": outbounds,
-		"route": db.Record{"default_domain_resolver": "local", "final": "SingPlane", "rules": []db.Record{
-			{"action": "sniff"}, {"protocol": "dns", "action": "hijack-dns"},
-			{"ip_is_private": true, "action": "route", "outbound": "direct"},
-		}},
+		"route":     db.Record{"default_domain_resolver": "local", "final": "SingPlane", "rules": rules},
 	}, "", "  ")
 }

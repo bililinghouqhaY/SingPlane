@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, useId } from 'vue'
+import { computed, ref, useId, watch } from 'vue'
 import { Globe2, Plus, Trash2 } from 'lucide-vue-next'
 import type { MRSRuleProvider } from '../../types'
 import { isHttpsProviderUrl, mirrorUrl } from '../../lib/mrs'
@@ -23,9 +23,12 @@ const selectedMirror = computed(() => {
 })
 const errorId = useId()
 const search = ref('')
+const displayLimit = ref(100)
 const query = computed(() => search.value.trim().toLowerCase())
 const visible = computed(() => props.providers.map((item, i) => ({ item, i })).filter(({ item }) =>
   (item.name + ' ' + item.url + ' ' + item.behavior).toLowerCase().includes(query.value)))
+const displayedVisible = computed(() => visible.value.slice(0, displayLimit.value))
+watch(query, () => { displayLimit.value = 100 })
 const inheritedVisible = computed(() => {
   if (props.mode !== 'user') return []
   const userNames = new Set(props.providers.map(p => p.name).filter(Boolean))
@@ -53,6 +56,7 @@ function add() {
   let n = existing.length + 1
   while (existing.some(item => item.name === 'rules_' + n)) n++
   search.value = ''
+  if (props.providers.length >= displayLimit.value) displayLimit.value = props.providers.length + 1
   emit('update:providers', [...props.providers, { enabled: true, name: 'rules_' + n, behavior: 'domain', format: 'mrs', interval: 86400, url: '' }])
 }
 </script>
@@ -88,7 +92,7 @@ function add() {
       </article>
     </div>
     <p v-if="!visible.length && !inheritedVisible.length" class="muted">没有符合条件的规则集</p>
-    <article v-for="({ item, i }) in visible" :key="i">
+    <article v-for="({ item, i }) in displayedVisible" :key="i">
       <header>
         <strong>{{ item.name || '未命名规则集' }}</strong>
         <span v-if="mode === 'user'" class="pill accent">专属规则集</span>
@@ -107,17 +111,26 @@ function add() {
         <small v-if="!isHttpsProviderUrl(item.url)" :id="errorId + i" class="url danger-text">请输入以 https:// 开头的完整下载地址</small>
       </div>
     </article>
+    <div v-if="visible.length > displayedVisible.length" class="load-more">
+      <span class="muted">已显示 {{ displayedVisible.length }} / {{ visible.length }} 个规则集</span>
+      <button type="button" class="btn mini" @click="displayLimit += 100">再显示 100 个</button>
+      <button type="button" class="btn mini" @click="displayLimit = visible.length">显示全部</button>
+    </div>
   </section>
 </template>
 
 <style scoped>
-.rule-providers { min-width: 0; }
+.rule-providers { min-width: 0; max-width: 100%; }
+.card-head > div { min-width: 0; }
 .hint { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
-.mirrors, .tools, article header { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mirrors, .tools, article header, .load-more { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .mirrors button[aria-pressed="true"] { background: var(--accent-bg); color: var(--accent); }
 .tools { margin-bottom: 14px; }
-.inherited-list { display: grid; gap: 8px; margin: 12px 0; }
-article { background: var(--card); border: 1px solid var(--line); border-radius: 15px; padding: 13px; }
+.tools input { flex: 1 1 180px; min-width: 0; }
+.inherited-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin: 12px 0; }
+article { background: var(--card); border: 1px solid var(--line); border-radius: 15px; padding: 13px; min-width: 0; content-visibility: auto; contain-intrinsic-size: auto 130px; }
+.load-more { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12px; }
+.load-more span { margin-right: auto; }
 article.inherited { opacity: 0.9; padding: 10px 13px; background: var(--field); }
 article.inherited header { margin-bottom: 0; }
 article + article { margin-top: 10px; }

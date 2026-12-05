@@ -62,6 +62,11 @@ func (a *Auth) revokeUserSessions(userID int64) {
 			delete(a.userSessions, id)
 		}
 	}
+	for id, t := range a.memberRegisterChallenges {
+		if t.id == userID {
+			delete(a.memberRegisterChallenges, id)
+		}
+	}
 }
 func (a *Auth) memberLogin(w http.ResponseWriter, r *http.Request, id int64, scope, proof string, ttl time.Duration) {
 	a.read(r, UserCookie, "session", true)

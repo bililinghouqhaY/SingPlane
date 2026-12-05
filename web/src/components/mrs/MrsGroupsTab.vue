@@ -360,23 +360,27 @@ function addName(i: number) {
 </template>
 
 <style scoped>
-.groups { display: grid; gap: 14px; min-width: 0; }
-.head-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.groups { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; min-width: 0; }
+.panel { min-width: 0; max-width: 100%; }
+.card-head > div { min-width: 0; }
+.head-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; max-width: 100%; }
 .hint { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
-.filters-row { display: flex; gap: 9px; align-items: center; margin: 0 0 14px; }
-.filters-row select { width: auto; }
-.group { border-top: 1px solid var(--line); }
+.filters-row { display: flex; flex-wrap: wrap; gap: 9px; align-items: center; margin: 0 0 14px; min-width: 0; }
+.filters-row input { flex: 1 1 180px; min-width: 0; }
+.filters-row select { width: auto; max-width: 100%; }
+.group { border-top: 1px solid var(--line); min-width: 0; content-visibility: auto; contain-intrinsic-size: auto 52px; }
 .group.inherited .summary { opacity: 0.92; }
 .summary, .group-title, .controls, .chips, .members li { display: flex; align-items: center; gap: 7px; }
-.summary { flex-wrap: wrap; padding: 9px 0; }
+.summary { flex-wrap: wrap; padding: 9px 0; min-width: 0; }
 .order-index { width: 22px; text-align: right; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }
-.group-title { margin-right: auto; text-align: left; overflow-wrap: anywhere; }
+.group-title { margin-right: auto; text-align: left; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.group-title strong { min-width: 0; overflow-wrap: anywhere; }
 .group-title.static { padding-left: 4px; }
 .group-title svg { color: var(--accent); }
 .rotated { transform: rotate(-90deg); }
 .pill.accent { color: var(--accent); background: var(--accent-bg); }
-.controls { gap: 1px; }
-.editor { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 14px; padding: 14px; margin-bottom: 10px; background: var(--card); border: 1px solid var(--line); border-radius: 15px; }
+.controls { gap: 1px; flex-wrap: wrap; flex-shrink: 0; max-width: 100%; }
+.editor { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 14px; padding: 14px; margin-bottom: 10px; background: var(--card); border: 1px solid var(--line); border-radius: 15px; min-width: 0; max-width: 100%; }
 fieldset { grid-column: 1 / -1; min-width: 0; margin: 0; padding: 0; border: 0; }
 legend { font-weight: 600; font-size: 13px; }
 .chips { flex-wrap: wrap; padding-top: 9px; }

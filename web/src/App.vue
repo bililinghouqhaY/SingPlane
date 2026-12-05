@@ -6,6 +6,7 @@ import {
   UsersRound,
   Server,
   Workflow,
+  FileCode2,
   Layers,
   Archive,
   SlidersHorizontal,
@@ -30,6 +31,7 @@ import StatusView from './views/StatusView.vue'
 import UsersView from './views/UsersView.vue'
 import NodesView from './views/NodesView.vue'
 import EndpointsView from './views/EndpointsView.vue'
+import SubConfigView from './views/SubConfigView.vue'
 import MrsView from './views/MrsView.vue'
 import SubAuditView from './views/SubAuditView.vue'
 import SecurityView from './views/SecurityView.vue'
@@ -49,6 +51,7 @@ const links = [
   { id: 'users', label: '用户管理', icon: UsersRound, view: UsersView },
   { id: 'nodes', label: '物理节点', icon: Server, view: NodesView },
   { id: 'endpoints', label: '线路与中转', icon: Workflow, view: EndpointsView },
+  { id: 'sub', label: '标准订阅', icon: FileCode2, view: SubConfigView },
   { id: 'mrs', label: 'MRS 配置', icon: Layers, view: MrsView },
   { id: 'audit', label: '订阅审计', icon: ShieldAlert, view: SubAuditView },
   { id: 'security', label: '安全中心', icon: ShieldCheck, view: SecurityView },

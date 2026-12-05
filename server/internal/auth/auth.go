@@ -73,8 +73,9 @@ type ticket struct {
 }
 
 const (
-	maxMemberPasskeys  = 10
-	maxCredentialIDLen = 256
+	maxMemberPasskeys     = 10
+	maxAdminDescriptorPad = 64
+	maxCredentialIDLen    = 256
 )
 
 type Auth struct {
@@ -83,11 +84,11 @@ type Auth struct {
 	key           [32]byte
 	descriptorKey string
 
-	mu                                sync.Mutex
-	adminSessions, userSessions       map[string]ticket
-	adminChallenges, memberChallenges map[string]ticket
-	memberRegisterChallenges          map[string]ticket
-	descriptorCounts                  map[int]int
+	mu                                      sync.Mutex
+	adminSessions, userSessions             map[string]ticket
+	adminChallenges, memberChallenges       map[string]ticket
+	memberRegisterChallenges                map[string]ticket
+	descriptorCounts, adminDescriptorCounts map[int]int
 
 	credentialChanges sync.Mutex
 }
@@ -106,7 +107,10 @@ func New(d *sql.DB, c config.Config) (*Auth, error) {
 	if err = d.QueryRow("SELECT value FROM system_settings WHERE key='_member_descriptor_key'").Scan(&a.descriptorKey); err != nil {
 		return nil, err
 	}
-	if err = a.loadMemberDescriptorCounts(); err != nil {
+	if a.descriptorCounts, err = a.loadDescriptorCounts(memberRealm.credentials, memberRealm.owner, maxMemberPasskeys); err != nil {
+		return nil, err
+	}
+	if a.adminDescriptorCounts, err = a.loadDescriptorCounts(adminRealm.credentials, adminRealm.owner, maxAdminDescriptorPad); err != nil {
 		return nil, err
 	}
 	_, err = rand.Read(a.key[:])
@@ -118,30 +122,18 @@ func (a *Auth) ReloadMemberDescriptors() error {
 	if err := a.DB.QueryRow("SELECT value FROM system_settings WHERE key='_member_descriptor_key'").Scan(&key); err != nil {
 		return err
 	}
-	rows, err := a.DB.Query(`SELECT size,max(n) FROM (
-		SELECT length(id) AS size,count(*) AS n FROM user_passkey_credentials GROUP BY user_id,length(id)
-	) GROUP BY size`)
+	memberCounts, err := a.loadDescriptorCounts(memberRealm.credentials, memberRealm.owner, maxMemberPasskeys)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	counts := map[int]int{32: 1}
-	for rows.Next() {
-		var size, n int
-		if err = rows.Scan(&size, &n); err != nil {
-			return err
-		}
-		size = base64.RawURLEncoding.DecodedLen(size)
-		if size > 0 && size <= maxCredentialIDLen {
-			counts[size] = min(maxMemberPasskeys, max(n, counts[size]))
-		}
-	}
-	if err := rows.Err(); err != nil {
+	adminCounts, err := a.loadDescriptorCounts(adminRealm.credentials, adminRealm.owner, maxAdminDescriptorPad)
+	if err != nil {
 		return err
 	}
 	a.mu.Lock()
 	a.descriptorKey = key
-	a.descriptorCounts = counts
+	a.descriptorCounts = memberCounts
+	a.adminDescriptorCounts = adminCounts
 	a.mu.Unlock()
 	return nil
 }
@@ -186,11 +178,15 @@ func challengePoolKey(cookieName, kind string, member bool) string {
 	return cookieName
 }
 
+func ineligiblePrefix(member bool) string {
+	return "ineligible:" + selectRealm(member).account + ":"
+}
+
 func (a *Auth) storeChallenge(w http.ResponseWriter, r *http.Request, cookieName, kind string, member bool, t ticket, ttl time.Duration) {
 	if t.ineligible {
 		// Stateless synthetic challenge cookie so unauthenticated invalid-username
-		// floods cannot allocate or evict real entries from memberChallenges.
-		id := "ineligible:" + db.Token()
+		// floods cannot allocate or evict real entries from challenge pools.
+		id := ineligiblePrefix(member) + db.Token()
 		cookie(w, r, cookieName, id+"."+a.sign(id), int(ttl.Seconds()))
 		return
 	}
@@ -224,7 +220,7 @@ func (a *Auth) readChallenge(r *http.Request, cookieName, kind string, member, c
 	if !ok || !hmac.Equal([]byte(sig), []byte(a.sign(id))) {
 		return ticket{}, "", false
 	}
-	if strings.HasPrefix(id, "ineligible:") {
+	if strings.HasPrefix(id, ineligiblePrefix(member)) {
 		return ticket{ineligible: true, kind: selectRealm(member).account + "/" + kind}, id, true
 	}
 	a.mu.Lock()
@@ -442,9 +438,31 @@ func (realm realm) load(ctx context.Context, q db.Querier, id int64) (*Admin, er
 	}
 	return u, rows.Err()
 }
+func oldestMemberPasskeyIDs(ctx context.Context, q db.Querier, userID int64, limit int) ([]string, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := q.QueryContext(ctx, `SELECT id FROM user_passkey_credentials
+		WHERE user_id=? ORDER BY last_used_at ASC, created_at ASC, id ASC LIMIT ?`, userID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 func (a *Auth) Begin(w http.ResponseWriter, r *http.Request, kind, username string, member bool) (any, error) {
 	realm := selectRealm(member)
 	var t ticket
+	var sessionScope string
 	t.rateName = UsernameRateKey(username)
 	t.kind = realm.account + "/" + kind
 	if kind == "register" {
@@ -461,27 +479,26 @@ func (a *Auth) Begin(w http.ResponseWriter, r *http.Request, kind, username stri
 		}
 		t.id = session.id
 		t.session = sid
+		sessionScope = session.scope
 	} else {
 		query := "SELECT id FROM " + realm.account + " WHERE username=?"
 		if member {
 			query += " AND must_enroll_passkey=0"
 		}
 		err := a.DB.QueryRowContext(r.Context(), query, username).Scan(&t.id)
-		if errors.Is(err, sql.ErrNoRows) && member {
+		if errors.Is(err, sql.ErrNoRows) {
 			t.ineligible = true
-		} else if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrCredentials
 		} else if err != nil {
 			return nil, err
 		}
 	}
 	u, err := realm.load(r.Context(), a.DB, t.id)
-	if member && kind == "login" && (t.ineligible || errors.Is(err, sql.ErrNoRows) || (err == nil && len(u.keys) == 0)) {
+	if kind == "login" && (t.ineligible || errors.Is(err, sql.ErrNoRows) || (err == nil && len(u.keys) == 0)) {
 		// Offer a stable synthetic descriptor and challenge for an ineligible name.
 		// Its ticket has no account and can never finish successfully.
 		t.id = 0
 		t.ineligible = true
-		u = &Admin{member: true, keys: []wa.Credential{{ID: []byte{0}}}}
+		u = &Admin{member: member, keys: []wa.Credential{{ID: []byte{0}}}}
 	} else if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrCredentials
 	} else if err != nil {
@@ -489,11 +506,24 @@ func (a *Auth) Begin(w http.ResponseWriter, r *http.Request, kind, username stri
 	}
 	var result any
 	if kind == "register" {
-		if member && len(u.keys) >= maxMemberPasskeys {
+		if member && sessionScope != OnboardingScope && len(u.keys) >= maxMemberPasskeys {
 			return nil, errors.New("passkey limit reached")
+		}
+		skipExclude := map[string]struct{}{}
+		if member && sessionScope == OnboardingScope && len(u.keys) >= maxMemberPasskeys {
+			evictIDs, err := oldestMemberPasskeyIDs(r.Context(), a.DB, t.id, len(u.keys)-maxMemberPasskeys+1)
+			if err != nil {
+				return nil, err
+			}
+			for _, id := range evictIDs {
+				skipExclude[id] = struct{}{}
+			}
 		}
 		exclude := []protocol.CredentialDescriptor{}
 		for _, key := range u.keys {
+			if _, skip := skipExclude[base64.RawURLEncoding.EncodeToString(key.ID)]; skip {
+				continue
+			}
 			exclude = append(exclude, key.Descriptor())
 		}
 		result, t.data, err = a.web.BeginRegistration(u, wa.WithExclusions(exclude))
@@ -503,11 +533,11 @@ func (a *Auth) Begin(w http.ResponseWriter, r *http.Request, kind, username stri
 		}
 		var options *protocol.CredentialAssertion
 		options, t.data, err = a.web.BeginLogin(u, wa.WithUserVerification(protocol.VerificationRequired))
-		if err == nil && member {
+		if err == nil {
 			if t.ineligible {
 				options.Response.AllowedCredentials = nil
 			}
-			a.maskMemberDescriptors(username, options)
+			a.maskDescriptors(member, username, options)
 		}
 		result = options
 	}
@@ -518,45 +548,79 @@ func (a *Auth) Begin(w http.ResponseWriter, r *http.Request, kind, username stri
 	return result, nil
 }
 
-func (a *Auth) loadMemberDescriptorCounts() error {
+func (a *Auth) loadDescriptorCounts(table, owner string, capLimit int) (map[int]int, error) {
 	rows, err := a.DB.Query(`SELECT size,max(n) FROM (
-		SELECT length(id) AS size,count(*) AS n FROM user_passkey_credentials GROUP BY user_id,length(id)
+		SELECT length(id) AS size,count(*) AS n FROM ` + table + ` GROUP BY ` + owner + `,length(id)
 	) GROUP BY size`)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
-	a.descriptorCounts = map[int]int{32: 1}
+	counts := map[int]int{32: 1}
 	for rows.Next() {
 		var size, n int
 		if err = rows.Scan(&size, &n); err != nil {
-			return err
+			return nil, err
 		}
 		size = base64.RawURLEncoding.DecodedLen(size)
-		a.descriptorCounts[size] = max(n, a.descriptorCounts[size])
+		if size > 0 && size <= maxCredentialIDLen {
+			if capLimit > 0 {
+				n = min(capLimit, n)
+			}
+			counts[size] = max(n, counts[size])
+		}
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return counts, nil
 }
 
-func (a *Auth) recordMemberDescriptorCounts(keys []wa.Credential) {
+func (a *Auth) recordDescriptorCounts(member bool, keys []wa.Credential) {
 	counts := map[int]int{}
 	for _, key := range keys {
-		counts[len(key.ID)]++
+		if len(key.ID) > 0 && len(key.ID) <= maxCredentialIDLen {
+			counts[len(key.ID)]++
+		}
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	target := a.adminDescriptorCounts
+	capLimit := maxAdminDescriptorPad
+	if member {
+		target = a.descriptorCounts
+		capLimit = maxMemberPasskeys
+	}
+	if target == nil {
+		target = map[int]int{32: 1}
+		if member {
+			a.descriptorCounts = target
+		} else {
+			a.adminDescriptorCounts = target
+		}
+	}
 	for size, n := range counts {
-		a.descriptorCounts[size] = max(a.descriptorCounts[size], n)
+		target[size] = min(capLimit, max(target[size], n))
 	}
 }
 
-// Pad the public list to the same size distribution for all names. Only real
-// IDs remain in SessionData for assertion verification.
-func (a *Auth) maskMemberDescriptors(username string, options *protocol.CredentialAssertion) {
+// Pad the public list to the same size distribution for all names in the realm.
+// Only real IDs remain in SessionData for assertion verification.
+func (a *Auth) maskDescriptors(member bool, username string, options *protocol.CredentialAssertion) {
 	a.mu.Lock()
-	shape := maps.Clone(a.descriptorCounts)
+	var shape map[int]int
+	capLimit := maxAdminDescriptorPad
+	if member {
+		shape = maps.Clone(a.descriptorCounts)
+		capLimit = maxMemberPasskeys
+	} else {
+		shape = maps.Clone(a.adminDescriptorCounts)
+	}
 	dkey := a.descriptorKey
 	a.mu.Unlock()
+	if len(shape) == 0 {
+		shape = map[int]int{32: 1}
+	}
 	allowed := options.Response.AllowedCredentials
 	counts := map[int]int{}
 	for i := range allowed {
@@ -564,6 +628,9 @@ func (a *Auth) maskMemberDescriptors(username string, options *protocol.Credenti
 		counts[len(allowed[i].CredentialID)]++
 	}
 	mac := hmac.New(sha256.New, []byte(dkey))
+	if !member {
+		mac.Write([]byte("admin\x00"))
+	}
 	mac.Write([]byte(username))
 	seed := [32]byte(mac.Sum(nil))
 	random := prng.NewChaCha8(seed)
@@ -571,7 +638,7 @@ func (a *Auth) maskMemberDescriptors(username string, options *protocol.Credenti
 		if size <= 0 || size > maxCredentialIDLen {
 			continue
 		}
-		capCount := min(shape[size], maxMemberPasskeys)
+		capCount := min(shape[size], capLimit)
 		for i := counts[size]; i < capCount; i++ {
 			id := make([]byte, size)
 			random.Read(id)
@@ -642,7 +709,7 @@ func (a *Auth) Finish(w http.ResponseWriter, r *http.Request, kind, name string,
 	}
 	var key *wa.Credential
 	if kind == "register" {
-		if member && len(u.keys) >= maxMemberPasskeys {
+		if member && session.scope != OnboardingScope && len(u.keys) >= maxMemberPasskeys {
 			return nil, errors.New("passkey limit reached")
 		}
 		key, err = a.web.FinishRegistration(u, *t.data, r)
@@ -658,9 +725,23 @@ func (a *Auth) Finish(w http.ResponseWriter, r *http.Request, kind, name string,
 		return nil, err
 	}
 	response := db.Record{"ok": true}
+	var evicted map[string]struct{}
 	if kind == "register" {
 		if name == "" {
 			name = "Passkey"
+		}
+		if member && session.scope == OnboardingScope && len(u.keys) >= maxMemberPasskeys {
+			evictIDs, evictErr := oldestMemberPasskeyIDs(r.Context(), tx, t.id, len(u.keys)-maxMemberPasskeys+1)
+			if evictErr != nil {
+				return nil, evictErr
+			}
+			evicted = make(map[string]struct{}, len(evictIDs))
+			for _, evictID := range evictIDs {
+				if _, evictErr = tx.ExecContext(r.Context(), "DELETE FROM user_passkey_credentials WHERE user_id=? AND id=?", t.id, evictID); evictErr != nil {
+					return nil, evictErr
+				}
+				evicted[evictID] = struct{}{}
+			}
 		}
 		now := time.Now().Unix()
 		_, err = tx.ExecContext(r.Context(), "INSERT INTO "+realm.credentials+"(id,"+realm.owner+",name,credential_json,created_at) VALUES(?,?,?,?,?)", id, t.id, name, string(b), now)
@@ -687,10 +768,16 @@ func (a *Auth) Finish(w http.ResponseWriter, r *http.Request, kind, name string,
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
-	if member {
-		if kind == "register" {
-			a.recordMemberDescriptorCounts(append(u.keys, *key))
+	if kind == "register" {
+		remaining := make([]wa.Credential, 0, len(u.keys)+1)
+		for _, existing := range u.keys {
+			if _, removed := evicted[base64.RawURLEncoding.EncodeToString(existing.ID)]; !removed {
+				remaining = append(remaining, existing)
+			}
 		}
+		a.recordDescriptorCounts(member, append(remaining, *key))
+	}
+	if member {
 		a.memberLogin(w, r, t.id, UserScope, id, 12*time.Hour)
 	} else if kind == "login" {
 		a.login(w, r, t.id, revision)

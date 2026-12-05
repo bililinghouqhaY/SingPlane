@@ -3,9 +3,10 @@ import { api, ApiError } from './api'
 import { normalizeOverride } from './mrs'
 
 // Keep subscription links and other response-only fields out of editable drafts.
-export async function fetchMrsDraft(id: number, expectedUid: string): Promise<MRSUserDetailResponse> {
+export async function fetchMrsDraft(id: number, expectedUid: string, variant: 'mrs' | 'sub' = 'mrs'): Promise<MRSUserDetailResponse> {
   if (!expectedUid) throw new Error('用户身份不可用，请刷新列表')
-  const detail = await api<MRSUserDetailResponse>('admin/mrs/users/' + id + '?expected_uid=' + encodeURIComponent(expectedUid))
+  const base = variant === 'sub' ? 'admin/sub-config' : 'admin/mrs'
+  const detail = await api<MRSUserDetailResponse>(base + '/users/' + id + '?expected_uid=' + encodeURIComponent(expectedUid))
   if (detail.uid !== expectedUid || detail.user_id !== id) throw new ApiError(409, '用户已变更，请刷新列表')
   const { user_id, uid, username, enabled, mode, node_prefix, override, updated_at } = detail
   return { user_id, uid, username, enabled, mode, node_prefix, override: normalizeOverride(override), updated_at }
